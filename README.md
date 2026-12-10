@@ -30,7 +30,7 @@ For each session it prints:
 The repository is private. Use any of these with an account that has access:
 
 ```bash
-# Whole repository (includes the patch below)
+# Whole repository
 gh repo clone sangnt1552314/hermes
 # or: git clone https://github.com/sangnt1552314/hermes.git
 
@@ -137,26 +137,33 @@ record every request and response. The policy server turns this off at
 `src/colosseum_policy_server/backends/inspect_agent.py`, where it passes
 `wire_capture=False`.
 
-[`patches/policy-server-wire-capture.patch`](patches/policy-server-wire-capture.patch)
-makes this a setting that is off by default. The patch applies to the
-policy-server `main` and `feat/ergo-kiro` branches. It makes two changes:
-
-1. Pass `wire_capture=bool(settings.get("wire_capture", False))` instead of `False`.
-2. Start capture for the session once the agent exists, by calling
-   `self.agent.on_trial_start("trial", 0, str(self.log_dir), self.log_id)`.
-   Without this call, the agent plugin never opens a capture file.
+Turning it on takes two small code edits in that file and one config setting,
+on the machine that runs the policy server. Capture stays off unless the config
+asks for it.
 
 ### Steps
 
-1. Apply the patch on the machine that runs the policy server. With `hermes`
-   cloned next to `robocolosseum-policy-server`:
+1. In `src/colosseum_policy_server/backends/inspect_agent.py`, find where the
+   agent is built (`self.agent = factory(..., wire_capture=False, ...)`) and pass
+   the setting instead of `False`:
 
-   ```bash
-   cd robocolosseum-policy-server
-   git apply ../hermes/patches/policy-server-wire-capture.patch
+   ```python
+   wire=wire, wire_capture=bool(settings.get("wire_capture", False)), **kwargs)
    ```
 
-2. Add `wire_capture: true` next to `log_dir` in the policy-server runtime
+2. At the end of that same `try` block, after the Antigravity branch, start
+   capture for the session:
+
+   ```python
+   if getattr(self.agent, "_capture", None) is not None:
+       self.agent.on_trial_start("trial", 0, str(self.log_dir), self.log_id)
+   ```
+
+   Without this call the agent plugin never opens a capture file. The policy
+   server's existing `on_trial_end` call closes it and writes
+   `metadata.wire_capture` into the session record.
+
+3. Add `wire_capture: true` next to `log_dir` in the policy-server runtime
    config. Use `backend.options.llm` for every LLM model, or one model's
    `backend_options` for just that model:
 
@@ -169,13 +176,14 @@ policy-server `main` and `feat/ergo-kiro` branches. It makes two changes:
          wire_capture: true
    ```
 
-3. Restart the policy server and run a session. Its record
+4. Restart the policy server and run a session. Its record
    `agent-logs/<id>.json` now has `metadata.wire_capture` pointing to
    `wire/<id>/trial-e0/calls.jsonl`. `extract_traces.py` picks it up
    automatically and fills the `thinking`, `call_time` and `response_s`
    columns.
 
-To turn it off again, remove `wire_capture: true` or set it to `false`.
+To turn it off again, remove `wire_capture: true` or set it to `false`. The code
+edits can stay: they do nothing while the setting is off.
 
 ### What shows up as thinking
 
@@ -190,8 +198,8 @@ reasoning depends on the provider and on how the agent plugin calls it:
 | Gemini | Only if thought parts are returned |
 | CLI routes (Claude Code login, Kiro / Amazon Ergo, Antigravity) | Whatever the CLI returns, often none |
 
-Call times (`call_time`, `response_s`) are recorded on every route above,
-including Kiro, even when no thinking is returned.
+Call times (`call_time`, `response_s`) are recorded on every route above, even
+when no thinking is returned.
 
 CaP-X models cannot be captured yet: the pinned `inspect-robots-capx` creates its
 LLM clients without a capture hook.
@@ -207,10 +215,10 @@ LLM clients without a capture hook.
 - **Keys.** API keys are not written. Only request bodies are recorded, and keys
   travel in headers.
 
-The patch was checked against the policy server's own agent tests: 41 existing
-tests, plus a captured session and an off-by-default session, all passed. In
-that run, the extractor showed the captured thinking next to each note and tool
-call.
+These edits were checked against the policy server's own agent tests: 41
+existing tests, plus a captured session and an off-by-default session, all
+passed. In that run, the extractor showed the captured thinking next to each
+note and tool call.
 
 ## Reading the output
 
