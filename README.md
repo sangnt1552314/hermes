@@ -13,6 +13,7 @@ For each session it prints:
 | What | Where it comes from | Agent models | CaP-X (`-capx`) models |
 |---|---|---|---|
 | Goal, model, robot, stop reason and step | session record | yes | yes |
+| **Run**: the Router run ID, on every action row | session record | yes | yes |
 | **Note**: the model's own explanation of each action ("what I see, why I chose this") | required `note` argument on every tool call | yes | n/a |
 | **Says**: any free text the model wrote alongside the call | assistant message | yes | n/a |
 | **Tool call**: tool name and arguments (`move_joints`, `take_pic`, `done`, …) | assistant tool calls | yes | n/a |
@@ -22,6 +23,7 @@ For each session it prints:
 | Hindsight: the model's lessons when it stops | session record | when reported | no |
 | Token usage | session record | yes | no |
 | **Thinking**: the model's hidden reasoning | raw provider capture | only with [raw capture on](#turning-on-raw-capture-thinking) | not available |
+| **Asked at / answer time**: when the model was asked for each turn, and how many seconds it took to answer | raw provider capture | only with [raw capture on](#turning-on-raw-capture-thinking) | not available |
 
 ## Download
 
@@ -109,9 +111,12 @@ record was written.
 
 | Column | Meaning |
 |---|---|
-| `session`, `time`, `model`, `robot`, `policy`, `goal` | Which session the action belongs to |
+| `session`, `run_id`, `model`, `robot`, `policy`, `goal` | Which session and Router run the action belongs to |
+| `time` | When the session record was last written (about when the session ended); the same for every row of a session |
 | `turn` | The model's reply number in the session (1, 2, …) |
 | `step` | Robot control step of the observation the model was answering (agent models) |
+| `call_time` | Wall-clock time the model was asked for this turn (first attempt), when raw capture was on |
+| `response_s` | Seconds until the model's answer arrived, retries and back-off included, when raw capture was on |
 | `tool` | Tool called (agent), or `code` / `FINISH` / `GIVE_UP` / `REGENERATE` (CaP-X) |
 | `note` | The model's explanation passed with the tool call |
 | `text` | Free text the model wrote (agent), or the generated code (CaP-X) |
@@ -167,7 +172,8 @@ policy-server `main` and `feat/ergo-kiro` branches. It makes two changes:
 3. Restart the policy server and run a session. Its record
    `agent-logs/<id>.json` now has `metadata.wire_capture` pointing to
    `wire/<id>/trial-e0/calls.jsonl`. `extract_traces.py` picks it up
-   automatically and fills the `thinking` column.
+   automatically and fills the `thinking`, `call_time` and `response_s`
+   columns.
 
 To turn it off again, remove `wire_capture: true` or set it to `false`.
 
@@ -183,6 +189,9 @@ reasoning depends on the provider and on how the agent plugin calls it:
 | OpenAI-compatible chat relays (e.g. Grok, Gemini through a relay) | Only if the relay returns `reasoning_content` or `reasoning` |
 | Gemini | Only if thought parts are returned |
 | CLI routes (Claude Code login, Kiro / Amazon Ergo, Antigravity) | Whatever the CLI returns, often none |
+
+Call times (`call_time`, `response_s`) are recorded on every route above,
+including Kiro, even when no thinking is returned.
 
 CaP-X models cannot be captured yet: the pinned `inspect-robots-capx` creates its
 LLM clients without a capture hook.
@@ -206,7 +215,9 @@ call.
 ## Reading the output
 
 - **Turn** counts the model's replies. **Step** is the robot control step it
-  was answering. A move tool's result says how many steps it took
+  was answering. Without raw capture, step is the only per-action clock:
+  step ÷ control rate (10 Hz on SO101) is robot time since the start, which
+  leaves out the time spent waiting for the model. A move tool's result says how many steps it took
   (e.g. `executing move_joints over 14 steps`), and the next turn's step
   increases by that amount.
 - Rows with a `result` like `ignored: one tool call per turn`, or an error, are

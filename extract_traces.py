@@ -12,7 +12,9 @@ LLM model's ``log_dir`` (default ``agent-logs/``):
 It emits one row per model action: an agent tool call (with the model's
 ``note`` explaining it, the arguments, and the tool's result) or a CaP-X code
 turn (with the generated code and its execution output). Hidden thinking is
-filled in only when raw wire capture was on and the provider returned it.
+filled in only when raw wire capture was on and the provider returned it; the
+wall-clock time of each model call and its response time also come from the
+capture.
 
 Standard library only; Python 3.9+. See README.md for usage.
 """
@@ -31,11 +33,12 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 ROW_FIELDS = [
-    "session", "time", "model", "robot", "policy", "goal",
-    "turn", "step", "tool", "note", "text", "thinking", "args", "result", "state",
+    "session", "run_id", "time", "model", "robot", "policy", "goal",
+    "turn", "step", "call_time", "response_s",
+    "tool", "note", "text", "thinking", "args", "result", "state",
     "stop_reason", "stop_step",
 ]
 SESSION_FIELDS = [
@@ -73,9 +76,12 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _stamp(seconds: float) -> str:
+    return _dt.datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _mtime(path: Path) -> str:
-    stamp = _dt.datetime.fromtimestamp(path.stat().st_mtime)
-    return stamp.strftime("%Y-%m-%d %H:%M:%S")
+    return _stamp(path.stat().st_mtime)
 
 
 def _session_from_record(path: Path) -> dict[str, Any] | None:
@@ -228,21 +234,30 @@ def _collect_thinking(value: Any, out: list[str]) -> None:
             _collect_thinking(item, out)
 
 
-def thinking_by_call(wire_path: str | None) -> list[str]:
-    """Reasoning text per logical LLM call, from the last attempt of each call."""
+def wire_calls(wire_path: str | None) -> list[dict[str, Any]]:
+    """Per logical LLM call: reasoning text (from its last attempt), when the
+    model was asked (first attempt's start) and seconds until its last attempt
+    ended, retries and back-off included."""
     if not wire_path:
         return []
-    last: dict[int, dict[str, Any]] = {}
+    attempts: dict[int, list[dict[str, Any]]] = {}
     for row in _read_jsonl(Path(wire_path)):
         call = row.get("call")
         if isinstance(call, int):
-            last[call] = row
+            attempts.setdefault(call, []).append(row)
     result = []
-    for call in sorted(last):
+    for call in sorted(attempts):
         found: list[str] = []
-        _collect_thinking(last[call].get("response"), found)
+        _collect_thinking(attempts[call][-1].get("response"), found)
         unique = list(dict.fromkeys(text.strip() for text in found if text and text.strip()))
-        result.append("\n\n".join(unique))
+        starts = [r["t"] for r in attempts[call] if isinstance(r.get("t"), (int, float))]
+        ends = [r["t"] + r["duration_s"] for r in attempts[call]
+                if isinstance(r.get("t"), (int, float)) and isinstance(r.get("duration_s"), (int, float))]
+        result.append({
+            "thinking": "\n\n".join(unique),
+            "call_time": _stamp(min(starts)) if starts else "",
+            "response_s": round(max(ends) - min(starts), 1) if starts and ends else None,
+        })
     return result
 
 
@@ -276,7 +291,7 @@ def _capx_feedback(text: str) -> str:
 def parse_session(session: dict[str, Any]) -> list[dict[str, Any]]:
     """Turn a session's messages into one row per model action."""
     messages = session.get("messages") or []
-    thinking = thinking_by_call(session.get("wire_capture"))
+    calls_made = wire_calls(session.get("wire_capture"))
     capx = session["policy"] == "capx"
     rows: list[dict[str, Any]] = []
     by_call_id: dict[str, dict[str, Any]] = {}
@@ -313,9 +328,11 @@ def parse_session(session: dict[str, Any]) -> list[dict[str, Any]]:
 
         turn += 1
         text = _text_of(content).strip()
+        made = calls_made[turn - 1] if turn - 1 < len(calls_made) else {}
         base = {
             "turn": turn, "step": step, "state": state, "text": text,
-            "thinking": thinking[turn - 1] if turn - 1 < len(thinking) else "",
+            "thinking": made.get("thinking", ""), "call_time": made.get("call_time", ""),
+            "response_s": made.get("response_s"),
             "tool": "", "note": "", "args": "", "result": "",
         }
         latest = []
@@ -343,15 +360,15 @@ def parse_session(session: dict[str, Any]) -> list[dict[str, Any]]:
             latest.append(row)
         rows.extend(latest)
 
-    if thinking and len(thinking) != turn:
-        warn(f"session {session['session']}: {len(thinking)} captured calls for {turn} "
-             "model turns; thinking may be misaligned")
+    if calls_made and len(calls_made) != turn:
+        warn(f"session {session['session']}: {len(calls_made)} captured calls for {turn} "
+             "model turns; thinking and call times may be misaligned")
     session["goal"] = goal
     session["turns"] = turn
     session["actions"] = len(rows)
     session["has_thinking"] = any(row["thinking"] for row in rows)
     for row in rows:
-        for key in ("session", "time", "model", "robot", "policy", "stop_reason", "stop_step"):
+        for key in ("session", "run_id", "time", "model", "robot", "policy", "stop_reason", "stop_step"):
             row[key] = session[key]
         row["goal"] = goal
     return rows
@@ -375,11 +392,21 @@ def _clip(text: Any, limit: int) -> str:
     return text
 
 
+def _when(row: dict[str, Any]) -> str:
+    """When the model was asked for this turn and how long it took to answer."""
+    when = row.get("call_time") or ""
+    if row.get("response_s") is not None:
+        when = f"{when}, answered in {row['response_s']} s" if when else f"answered in {row['response_s']} s"
+    return when
+
+
 def write_text(sessions: list[dict[str, Any]], out: io.TextIOBase, limit: int) -> None:
     for session in sessions:
         out.write("=" * 78 + "\n")
         out.write(f"{session['time']}  {session['model']}  robot={session['robot']}  "
                   f"policy={session['policy']}  session={session['session']}\n")
+        if session.get("run_id"):
+            out.write(f"run: {session['run_id']}\n")
         if session.get("goal"):
             out.write(f"goal: {session['goal']}\n")
         stop = session.get("stop_reason") or "none reported"
@@ -396,6 +423,8 @@ def write_text(sessions: list[dict[str, Any]], out: io.TextIOBase, limit: int) -
             header = f"\n-- turn {row['turn']}"
             if row.get("step") is not None:
                 header += f" · step {row['step']}"
+            if _when(row):
+                header += f" · {_when(row)}"
             out.write(header + "\n")
             fields = [("thinking", row["thinking"])]
             if row["text"] and row["text"] != row["note"].strip():
@@ -465,14 +494,15 @@ def write_html(sessions: list[dict[str, Any]], out: io.TextIOBase) -> None:
               f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M')} by extract_traces.py {__version__}</p>")
     out.write('<p><input id="filter" placeholder="Filter sessions (model, goal, text…)"></p>')
     out.write("<table><tr><th>Time</th><th>Model</th><th>Robot</th><th>Policy</th><th>Goal</th>"
-              "<th>Turns</th><th>Stop</th><th>Session</th></tr>")
+              "<th>Turns</th><th>Stop</th><th>Run</th><th>Session</th></tr>")
     for s in sessions:
         stop = esc(s.get("stop_reason") or "")
         if s.get("stop_step") is not None:
             stop += f" @ {esc(s['stop_step'])}"
         out.write(f"<tr><td>{esc(s['time'])}</td><td>{esc(s['model'])}</td><td>{esc(s['robot'])}</td>"
                   f"<td>{esc(s['policy'])}</td><td>{esc(s.get('goal'))}</td><td>{esc(s.get('turns'))}</td>"
-                  f"<td>{stop}</td><td><a href=\"#s-{esc(s['session'])}\">{esc(s['session'][:8])}</a></td></tr>")
+                  f"<td>{stop}</td><td>{esc(s.get('run_id'))}</td>"
+                  f"<td><a href=\"#s-{esc(s['session'])}\">{esc(s['session'][:8])}</a></td></tr>")
     out.write("</table>\n")
     for s in sessions:
         capx = s["policy"] == "capx"
@@ -489,13 +519,18 @@ def write_html(sessions: list[dict[str, Any]], out: io.TextIOBase) -> None:
             out.write("<p class=\"muted\">No transcript.</p></details>")
             continue
         show_thinking = any(row["thinking"] for row in s["rows"])
+        show_when = any(_when(row) for row in s["rows"])
         out.write("<table><tr><th>Turn</th><th>Step</th>")
+        if show_when:
+            out.write("<th>Asked at · answer time</th>")
         if show_thinking:
             out.write("<th>Thinking</th>")
         out.write("<th>Code</th><th>Action</th><th>Result</th></tr>" if capx else
                   "<th>Tool</th><th>Note / says</th><th>Arguments</th><th>Result</th></tr>")
         for row in s["rows"]:
             out.write(f"<tr><td>{esc(row['turn'])}</td><td>{esc(row['step'])}</td>")
+            if show_when:
+                out.write(f"<td>{esc(_when(row))}</td>")
             if show_thinking:
                 out.write(f"<td>{pre(row['thinking'], 'thinking')}</td>")
             if capx:
