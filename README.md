@@ -12,28 +12,38 @@ hermes/
 Runs on every station. It uploads each LLM trial's trace to a private Hugging
 Face dataset (`robocolosseum-llm-traces`) every 2 minutes.
 
-Set it up once per station. Download the script into the folder that holds the
-policy server and client, then run it:
+Set it up once per station:
 
-```
-<station folder>/
-├── upload_llm_traces.py
-├── robocolosseum-policy-server/
-└── robocolosseum-client/
-```
+1. Download the script into the folder that holds the policy server and client:
 
-```bash
-cd <station folder>
-curl -fsSLO https://raw.githubusercontent.com/sangnt1552314/hermes/master/support_tools/upload_llm_traces.py
-python3 upload_llm_traces.py
-```
+   ```
+   <station folder>/
+   ├── upload_llm_traces.py
+   ├── robocolosseum-policy-server/
+   └── robocolosseum-client/
+   ```
 
-That's all: it installs a service that starts at every boot. The Hugging Face
-token comes from `tsang-key-network`.
+   ```bash
+   cd <station folder>
+   curl -fsSLO https://raw.githubusercontent.com/sangnt1552314/hermes/master/support_tools/upload_llm_traces.py
+   ```
 
-It also turns on wire capture and readable reasoning (OpenAI reasoning
-summaries, Claude summarized thinking) in the policy server. Restart the policy
-server once for this to take effect.
+2. Run it:
+
+   ```bash
+   python3 upload_llm_traces.py
+   ```
+
+   It installs a service that starts at every boot. It also turns on wire
+   capture and readable reasoning (OpenAI reasoning summaries, Claude
+   summarized thinking) in the policy server. The Hugging Face token comes from
+   `tsang-key-network`.
+
+3. **Restart the policy server.** Stop it and start it again the way you
+   usually do. Until it restarts, it saves no reasoning and nothing is
+   uploaded.
+
+To update the script later, repeat all three steps.
 
 Check it:
 
@@ -41,7 +51,8 @@ Check it:
 systemctl --user status hermes-trace-upload.service
 ```
 
-Turn wire capture and readable reasoning off, or back on:
+Turn wire capture and readable reasoning off, or back on, then restart the
+policy server:
 
 ```bash
 python3 upload_llm_traces.py --capture off
