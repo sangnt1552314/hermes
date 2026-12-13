@@ -48,8 +48,13 @@ To update the script later, repeat all three steps.
 Check it:
 
 ```bash
-systemctl --user status hermes-trace-upload.service
+systemctl --user status hermes-trace-upload.service    # is it running?
+journalctl --user -u hermes-trace-upload.service -f    # follow its log (Ctrl-C to stop)
+ls <station folder>/hermes/logs/                       # the same log, one file per start
 ```
+
+After the policy server restarts, its output shows a line starting with
+`[hermes] wire capture and readable reasoning on`.
 
 Turn wire capture and readable reasoning off, or back on, then restart the
 policy server:
