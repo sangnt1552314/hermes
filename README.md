@@ -31,10 +31,21 @@ python3 upload_llm_traces.py
 That's all: it installs a service that starts at every boot. The Hugging Face
 token comes from `tsang-key-network`.
 
+It also turns on wire capture and readable reasoning (OpenAI reasoning
+summaries, Claude summarized thinking) in the policy server. Restart the policy
+server once for this to take effect.
+
 Check it:
 
 ```bash
 systemctl --user status hermes-trace-upload.service
+```
+
+Turn wire capture and readable reasoning off, or back on:
+
+```bash
+python3 upload_llm_traces.py --capture off
+python3 upload_llm_traces.py --capture on
 ```
 
 ## manual_extract_traces.py
@@ -46,8 +57,3 @@ folder.
 python3 manual_extract_traces.py agent-logs | less
 python3 manual_extract_traces.py agent-logs -f html -o traces.html
 ```
-
-## Note
-
-Reasoning is only saved when the policy server has `wire_capture: true`.
-Without it, nothing is uploaded.

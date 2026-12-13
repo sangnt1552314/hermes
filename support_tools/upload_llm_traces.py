@@ -38,6 +38,15 @@ index.jsonl first. Running it again with no options is safe (it refreshes and re
     python upload_llm_traces.py --once       # upload what is new, then exit
     python upload_llm_traces.py --dry-run    # show what would be uploaded
     python upload_llm_traces.py --once --run run_cac1dcf7... --with-images
+    python upload_llm_traces.py --capture off    # stop wire capture and readable reasoning (--capture on again)
+
+The Policy Server saves no raw LLM calls by itself (it builds its agents with wire_capture=False). This
+script turns that on, without editing any Policy Server file: it puts hermes_capture.py and hermes_capture.pth
+into the Policy Server's virtualenv (robocolosseum-policy-server/.venv; --policy-venv to change). With them,
+every LLM agent records its calls, and asks for readable reasoning: OpenAI reasoning summaries
+(reasoning.summary=auto) and Anthropic summarized thinking (thinking.display=summarized). It applies from the
+next Policy Server start. It is on unless turned off with --capture off, and the service puts the hook back
+if the virtualenv is rebuilt.
 
 The first run creates hermes/ next to this script: hermes/venv (a virtualenv with huggingface_hub,
 made once and reused), hermes/logs/ (one log per start) and hermes/uploads.json (what was uploaded
@@ -492,6 +501,189 @@ def ensure_venv():
     return py
 
 
+# ---------- wire capture and reasoning summaries in the Policy Server ----------
+# The Policy Server builds its LLM agents with wire_capture=False and asks for no readable reasoning. This
+# puts a startup hook into its virtualenv instead of editing its files, so its git checkout stays clean.
+
+CAPTURE_FILE = HERMES / 'capture'   # 'on' or 'off'; on when missing
+HOOK = 'hermes_capture'
+HOOK_SOURCE = r'''"""Wire capture and readable reasoning for the Colosseum Policy Server's LLM agents.
+
+Written by hermes upload_llm_traces.py (--capture on); --capture off removes it and hermes_capture.pth.
+It changes no Policy Server file. Once the Policy Server loads its inspect_agent backend, every LLM agent:
+  - records each LLM request and response to agent-logs/wire/<log_id>/trial-e0/calls.jsonl;
+  - asks for readable reasoning: OpenAI reasoning.summary=auto, Anthropic thinking.display=summarized.
+    If the provider refuses it (an OpenAI organization that is not verified), it asks again without it.
+It prints nothing at startup. HERMES_CAPTURE=0 turns it off for one process.
+"""
+import functools
+import importlib.abc
+import os
+import sys
+
+TARGET = 'colosseum_policy_server.backends.inspect_agent'
+# endpoint -> (request field, key, value, text of a 400 that refuses it)
+READABLE = {'/responses': ('reasoning', 'summary', 'auto', 'reasoning.summary'),
+            '/messages': ('thinking', 'display', 'summarized', 'display')}
+REFUSED = set()  # endpoints whose provider refused it: not asked again until the Policy Server restarts
+
+
+def log(message):
+    print(f'[hermes] {message}', file=sys.stderr, flush=True)
+
+
+def ask_for_reasoning(http):
+    """Make each request of this client ask for readable reasoning, where it already reasons."""
+    post = http.post
+
+    def hermes_post(url, *args, **kwargs):
+        body, ask = kwargs.get('json'), READABLE.get(str(url))
+        part = body.get(ask[0]) if ask and str(url) not in REFUSED and isinstance(body, dict) else None
+        # An OpenAI reasoning effort other than none, or Anthropic adaptive thinking.
+        if (not isinstance(part, dict) or ask[1] in part or part.get('effort') == 'none'
+                or part.get('type', 'adaptive') != 'adaptive'):
+            return post(url, *args, **kwargs)
+        part[ask[1]] = ask[2]
+        response = post(url, *args, **kwargs)
+        if response.status_code == 400 and ask[3] in response.text:
+            REFUSED.add(str(url))
+            del part[ask[1]]
+            log(f'the provider refused {ask[0]}.{ask[1]}={ask[2]}; asking without it from now on')
+            response = post(url, *args, **kwargs)
+        return response
+
+    http.post = hermes_post
+
+
+def patch_agent_class():
+    from inspect_robots_agent import LLMAgentPolicy
+    init = LLMAgentPolicy.__init__
+    if getattr(init, 'hermes', False):
+        return
+
+    @functools.wraps(init)
+    def __init__(self, *args, **kwargs):
+        if len(args) < 5:  # wire_capture is the fifth parameter; the Policy Server passes it by name
+            kwargs['wire_capture'] = True
+        init(self, *args, **kwargs)
+        http = getattr(getattr(self, '_client', None), '_http', None)
+        if http is not None:
+            try:
+                ask_for_reasoning(http)
+            except Exception as e:
+                log(f'cannot ask for readable reasoning: {type(e).__name__}: {e}')
+
+    __init__.hermes = True
+    LLMAgentPolicy.__init__ = __init__
+
+
+def patch_backend(module):
+    backend = module.InspectAgentBackend
+    start = backend.start_session
+
+    @functools.wraps(start)
+    async def start_session(self, *args, **kwargs):
+        try:
+            patch_agent_class()
+        except Exception as e:
+            log(f'cannot turn on wire capture: {type(e).__name__}: {e}')
+        await start(self, *args, **kwargs)
+        capture = getattr(self.agent, '_capture', None)
+        if capture is not None and not getattr(capture, 'began', False):
+            # The Policy Server never starts the capture; its end_session closes it and records the file.
+            try:
+                self.agent.on_trial_start('trial', 0, str(self.log_dir), self.log_id)
+            except Exception as e:
+                log(f'cannot start wire capture: {type(e).__name__}: {e}')
+
+    backend.start_session = start_session
+    log('wire capture and readable reasoning on for LLM agents (hermes_capture)')
+
+
+class Loader(importlib.abc.Loader):
+    """The backend module's own loader, then the patch."""
+    def __init__(self, inner):
+        self.inner = inner
+
+    def create_module(self, spec):
+        return self.inner.create_module(spec)
+
+    def exec_module(self, module):
+        self.inner.exec_module(module)
+        try:
+            patch_backend(module)
+        except Exception as e:
+            log(f'cannot patch {TARGET}: {type(e).__name__}: {e}')
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+class Finder(importlib.abc.MetaPathFinder):
+    """Waits for the Policy Server to import its inspect_agent backend; nothing else is touched."""
+    def find_spec(self, name, path=None, target=None):
+        if name != TARGET:
+            return None
+        for finder in sys.meta_path:
+            spec = finder.find_spec(name, path, target) if finder is not self and hasattr(finder, 'find_spec') else None
+            if spec is not None and spec.loader is not None:
+                spec.loader = Loader(spec.loader)
+                return spec
+        return None
+
+
+try:
+    if os.environ.get('HERMES_CAPTURE', '1') != '0' and TARGET not in sys.modules:
+        sys.meta_path.insert(0, Finder())
+except Exception:
+    pass
+'''
+
+
+def capture_wanted():
+    try:
+        return CAPTURE_FILE.read_text().strip() != 'off'
+    except OSError:
+        return True
+
+
+def sync_capture_hook(venv, on):
+    """Put the hook into (on) or take it out of (off) the Policy Server's virtualenv.
+    Returns True if that changed anything, False if not, None if there is no such virtualenv."""
+    sites = sorted(Path(venv).glob('lib/python3*/site-packages'))
+    if not sites:
+        return None
+    changed = False
+    for site in sites:
+        module, pth = site / f'{HOOK}.py', site / f'{HOOK}.pth'
+        if on:
+            for path, text in ((module, HOOK_SOURCE), (pth, f'import {HOOK}\n')):  # module first, then .pth
+                if not path.exists() or path.read_text() != text:
+                    path.write_text(text)
+                    changed = True
+        else:
+            for path in (pth, module):
+                if path.exists():
+                    path.unlink()
+                    changed = True
+    return changed
+
+
+def set_capture(venv, on):
+    """Remember the choice (the service keeps it) and apply it to the Policy Server's virtualenv now."""
+    HERMES.mkdir(parents=True, exist_ok=True)
+    CAPTURE_FILE.write_text('on\n' if on else 'off\n')
+    word = 'on' if on else 'off'
+    changed = sync_capture_hook(venv, on)
+    if changed is None:
+        print(f'Wire capture and readable reasoning: {word}, but there is no Policy Server virtualenv at {venv}'
+              + ('; pass --policy-venv' if on else ''))
+    elif changed:
+        print(f'Wire capture and readable reasoning: {word} in {venv}. It applies from the next Policy Server start.')
+    else:
+        print(f'Wire capture and readable reasoning: already {word} in {venv}.')
+
+
 # ---------- start at every boot: a systemd user service ----------
 
 SERVICE = 'hermes-trace-upload.service'
@@ -552,7 +744,7 @@ def install_service():
         if r.returncode != 0:
             print(f'WARNING: could not let it start before login ({(r.stderr or r.stdout).strip()}); it will start '
                   f'when {user} logs in. To start it at boot without a login: sudo loginctl enable-linger {user}')
-    systemctl('restart' if changed else 'start', SERVICE)
+    systemctl('restart', SERVICE)  # also when only the script changed: the service runs the new code
     time.sleep(3)
     state = systemctl('is-active', SERVICE, check=False).stdout.strip()
     print(f'{SERVICE} is {state}; it starts at every boot and uploads new traces every 2 minutes.')
@@ -625,6 +817,11 @@ def parse_args():
     p.add_argument('--interval', type=int, default=120, help='seconds between checks for new traces (default 120)')
     p.add_argument('--agent-logs', type=Path, default=HERE / 'robocolosseum-policy-server/agent-logs')
     p.add_argument('--eval-runs', type=Path, default=HERE / 'robocolosseum-client/local/eval_runs')
+    p.add_argument('--capture', choices=('on', 'off'),
+                   help='turn wire capture and readable reasoning in the Policy Server on or off, then exit '
+                        '(default: on; applies from its next start)')
+    p.add_argument('--policy-venv', type=Path, default=HERE / 'robocolosseum-policy-server/.venv',
+                   help="the Policy Server's virtualenv, where --capture puts its hook")
     p.add_argument('--run', action='append', default=[], help='only this run_id (repeatable)')
     p.add_argument('--model', action='append', default=[], help='only this model name (repeatable)')
     p.add_argument('--since', help='only traces from this date on (YYYY-MM-DD)')
@@ -801,6 +998,16 @@ def main():
         print(f'Watching {args.agent_logs} every {args.interval} s for new traces (Ctrl-C to stop).')
     first = True
     while True:
+        if not args.dry_run and capture_wanted():
+            try:  # put the hook back if the Policy Server's virtualenv was rebuilt
+                changed = sync_capture_hook(args.policy_venv, True)
+                if changed:
+                    print(f'Wire capture hook put into {args.policy_venv}; it applies from the next Policy Server start.')
+                elif changed is None and first:
+                    print(f'WARNING: no Policy Server virtualenv at {args.policy_venv}; wire capture is not on '
+                          f'(--policy-venv to point at it)')
+            except OSError as e:
+                print(f'WARNING: cannot put the wire capture hook into {args.policy_venv}: {e}')
         try:
             upload_pass(args, connection, state, first)
         except SystemExit:
@@ -823,8 +1030,13 @@ if __name__ == '__main__':
     if '--uninstall-service' in sys.argv[1:]:
         uninstall_service()
         sys.exit(0)
+    cli = parse_args()
+    if cli.capture:
+        set_capture(cli.policy_venv, cli.capture == 'on')
+        sys.exit(0)
     if not sys.argv[1:] and systemd_available():
         # No options: set it up to run at every boot, start it now, and leave it to the service.
+        set_capture(cli.policy_venv, capture_wanted())
         install_service()
         sys.exit(0)
     bootstrap()   # re-runs this script inside hermes/venv
