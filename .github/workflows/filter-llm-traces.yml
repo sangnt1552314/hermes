@@ -1,0 +1,35 @@
+# Copies the LLM traces of completed Router evals into the private filtered dataset
+# (support_tools/filter_llm_traces.py). Its settings are repo secrets:
+# HF_TOKEN, RAW_TRACES_REPO, ROUTER_EXPORT_URL, ROUTER_EXPORT_TOKEN.
+name: Filter LLM traces
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'   # how often, in UTC: every 6 hours. Edit this line to change it.
+  workflow_dispatch:         # run it now: gh workflow run filter-llm-traces.yml
+
+concurrency:
+  group: filter-llm-traces
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  filter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install 'huggingface_hub>=1.0,<2'
+      - run: python support_tools/filter_llm_traces.py
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          RAW_TRACES_REPO: ${{ secrets.RAW_TRACES_REPO }}
+          ROUTER_EXPORT_URL: ${{ secrets.ROUTER_EXPORT_URL }}
+          ROUTER_EXPORT_TOKEN: ${{ secrets.ROUTER_EXPORT_TOKEN }}
+          HF_HUB_DISABLE_PROGRESS_BARS: '1'
+          PYTHONUNBUFFERED: '1'

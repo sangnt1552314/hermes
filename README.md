@@ -2,8 +2,11 @@
 
 ```
 hermes/
+├── .github/workflows/
+│   └── filter-llm-traces.yml      runs filter_llm_traces.py every 6 hours
 └── support_tools/
     ├── upload_llm_traces.py       runs automatically on every station
+    ├── filter_llm_traces.py       keeps the traces of completed Router evals
     └── manual_extract_traces.py   run by hand to read traces
 ```
 
@@ -63,6 +66,25 @@ policy server:
 python3 upload_llm_traces.py --capture off
 python3 upload_llm_traces.py --capture on
 ```
+
+## filter_llm_traces.py
+
+Copies the traces that belong to a completed Router eval into a second private
+dataset (the raw dataset's name plus `-filtered`), sorted by robot, day and
+eval, with the Router's result for each side. GitHub Actions runs it every 6
+hours. Each run copies only what is new.
+
+Its settings are repo secrets (`HF_TOKEN`, `RAW_TRACES_REPO`,
+`ROUTER_EXPORT_URL`, `ROUTER_EXPORT_TOKEN`). Run by hand, it reads them from
+`hermes/.env`, which git ignores.
+
+```bash
+gh workflow run filter-llm-traces.yml                   # run it now
+python3 support_tools/filter_llm_traces.py --dry-run     # match only; tables go to ./filtered-preview
+```
+
+To change how often it runs, edit the `cron:` line in
+`.github/workflows/filter-llm-traces.yml` (UTC).
 
 ## manual_extract_traces.py
 
