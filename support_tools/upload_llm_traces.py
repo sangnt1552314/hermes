@@ -8,7 +8,7 @@ Every LLM trial the Policy Server runs leaves, in robocolosseum-policy-server/ag
   transcripts/<log_id>/trial-e0.jsonl    the conversation as the agent kept it
 
 The run_id is the same one the Client uses for its recording folder
-(robocolosseum-client/local/eval_runs/<eval_id>/<run_id>/), so each trace is matched to its eval,
+(robocolosseum-client/<evaluation_dir>/<eval_id>/<run_id>/), so each trace is matched to its eval,
 side (A/B), task and model. The script also writes timeline.jsonl: one row per LLM call with its
 reasoning, the tools it called and their arguments, and when it happened, both as wall-clock time
 and as seconds into the run's recording, with the nearest recorded frame.
@@ -105,6 +105,17 @@ def iso(t):
 
 
 # ---------- matching a run_id to the Client's eval recording ----------
+
+def eval_roots(client):
+    """Where the Client keeps its evals: its default eval_runs, local/eval_runs, and the evaluation_dir of any of
+    its configs, all relative to the Client folder (as the Client's own scripts read them)."""
+    dirs = {'eval_runs', 'local/eval_runs'}
+    for config in (client / 'configs').glob('*.yaml'):
+        m = re.search(r'^evaluation_dir:\s*["\']?([^"\'#\s]+)', config.read_text(errors='ignore'), re.M)
+        if m:
+            dirs.add(m.group(1))
+    return [client / d for d in sorted(dirs)]
+
 
 def eval_index(eval_root):
     """run_id -> details of the eval it belongs to, from every eval folder's manifest.json."""
@@ -449,7 +460,7 @@ def write_index(rows, dest):
               '    transcript.jsonl              the conversation as the agent kept it',
               '```', '',
               '`<eval>` is `ev-xxxxxxxx` (Router eval) or `off-xxxxxxxx` (offline test eval); the two sides of one '
-              'eval share it. `run_id` matches the Client recording folder `local/eval_runs/<eval_id>/<run_id>/`.', '',
+              'eval share it. `run_id` matches the Client recording folder `<evaluation_dir>/<eval_id>/<run_id>/`.', '',
               '## Traces per day', '',
               '| date | ' + ' | '.join(models) + ' | total |', '|---|' + '---|' * (len(models) + 1)]
     for date in sorted(by_date, reverse=True):
@@ -816,7 +827,9 @@ def parse_args():
     p.add_argument('--uninstall-service', action='store_true', help='stop it starting at boot and remove the service')
     p.add_argument('--interval', type=int, default=120, help='seconds between checks for new traces (default 120)')
     p.add_argument('--agent-logs', type=Path, default=HERE / 'robocolosseum-policy-server/agent-logs')
-    p.add_argument('--eval-runs', type=Path, default=HERE / 'robocolosseum-client/local/eval_runs')
+    p.add_argument('--eval-runs', type=Path, action='append',
+                   help="a Client eval folder (repeatable; default: the Client's eval_runs, local/eval_runs and "
+                        "each config's evaluation_dir)")
     p.add_argument('--capture', choices=('on', 'off'),
                    help='turn wire capture and readable reasoning in the Policy Server on or off, then exit '
                         '(default: on; applies from its next start)')
@@ -845,7 +858,10 @@ def upload_pass(args, connection, state, first):
         return 0
     since = dt.datetime.strptime(args.since, '%Y-%m-%d').timestamp() if args.since else None
     repo_state = state.setdefault(args.repo or '(dry-run)', {})
-    runs = eval_index(args.eval_runs) if args.eval_runs.is_dir() else {}
+    runs = {}
+    for root in args.eval_runs or eval_roots(HERE / 'robocolosseum-client'):
+        if root.is_dir():
+            runs.update(eval_index(root))
     staging = args.keep_staging.resolve() if args.keep_staging else Path(tempfile.mkdtemp(prefix='llm-traces-'))
     staging.mkdir(parents=True, exist_ok=True)
     rows, skipped = [], {'unchanged': 0, 'no wire capture': 0, 'filtered': 0, 'nothing to upload': 0, 'too new': 0}

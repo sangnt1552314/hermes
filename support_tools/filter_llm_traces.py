@@ -8,7 +8,8 @@ Track export, and keeps each trace it can tie to a completed eval:
   time+task   same robot; the model is the Router policy on side A or B; the eval started at most
               40 min before the trace's first LLM call; its task is the trace's goal, word for word
 
-At most one trace is kept per eval side: a station match first, else the latest trace.
+At most one trace is kept per eval side: a station match first, else the latest trace. A time+task match is
+flagged ambiguous when another eval also fitted it, or another trace fitted the same eval side.
 
 The filtered dataset is the raw one's name plus "-filtered". Its layout (private; UTC+8 times, as in raw):
   README.md             counts per robot and model, how traces were matched, the columns
@@ -69,7 +70,7 @@ BATCH = 200  # traces per commit
 TRACE_FIELDS = ['robot', 'eval_date', 'eval_time', 'eval_id', 'side', 'model', 'policy', 'opponent', 'result',
                 'partial_success', 'opponent_partial_success', 'instruction', 'scene', 'institution', 'country',
                 'evaluator', 'confidence', 'difficulty', 'feedback', 'inference_mode', 'trace_start', 'stop_reason',
-                'llm_calls', 'readable_reasoning_calls', 'run_id', 'log_id', 'match', 'path', 'raw_path']
+                'llm_calls', 'readable_reasoning_calls', 'run_id', 'log_id', 'match', 'ambiguous', 'path', 'raw_path']
 
 
 def when(text):
@@ -124,7 +125,7 @@ def read_trace(folder, blobs, revision):
 
 
 def match(traces, evals):
-    """raw folder -> (eval ID, side, how it was matched)."""
+    """raw folder -> (eval ID, side, how it was matched, whether that match is ambiguous)."""
     by_policy = {}
     for e in evals.values():
         for side in 'AB':
@@ -137,7 +138,7 @@ def match(traces, evals):
         start = when(t['start'])
         if t['station_eval']:
             if t['station_eval'] in evals and not t['offline']:
-                found.append((1, start, folder, t['station_eval'], t['station_side'], 'station'))
+                found.append((1, start, folder, t['station_eval'], t['station_side'], 'station', 1))
             continue  # its eval is known but not completed on the Router (yet)
         policy = t['model'].replace('.', '-') + '-' + t['robot'].replace('_', '-')
         fits = [c for c in by_policy.get((t['robot'], policy), [])
@@ -145,11 +146,12 @@ def match(traces, evals):
                 and words(evals[c[2]]['instruction']) == words(t['goal'])]
         if fits:
             _, side, eval_id = max(fits)  # the latest eval that started before the trace
-            found.append((0, start, folder, eval_id, side, 'time+task'))
+            found.append((0, start, folder, eval_id, side, 'time+task', len(fits)))
     claims = {}
-    for _, _, folder, eval_id, side, how in sorted(found):  # later wins: station matches, then the latest trace
-        claims[(eval_id, side)] = (folder, how)
-    return {folder: (eval_id, side, how) for (eval_id, side), (folder, how) in claims.items()}
+    for _, _, folder, eval_id, side, how, fitted in sorted(found):  # later wins: station, then the latest trace
+        contested = how == 'time+task' and (eval_id, side) in claims
+        claims[(eval_id, side)] = (folder, how, fitted > 1 or contested)
+    return {folder: (eval_id, side, how, ambiguous) for (eval_id, side), (folder, how, ambiguous) in claims.items()}
 
 
 def trace_folder(e, side, model):
@@ -157,7 +159,7 @@ def trace_folder(e, side, model):
     return f"{e['robot']}/{model}/{local:%Y-%m-%d_%H%M%S}_ev-{e['evaluation_id'].split('_')[-1][:8]}_{side}"
 
 
-def trace_row(t, e, side, how, path, folder):
+def trace_row(t, e, side, how, ambiguous, path, folder):
     other = 'B' if side == 'A' else 'A'
     return {'robot': e['robot'], 'eval_date': f"{dt.datetime.fromtimestamp(when(e['eval_time']), LOCAL):%Y-%m-%d}",
             'eval_time': e['eval_time'],
@@ -170,7 +172,7 @@ def trace_row(t, e, side, how, path, folder):
                                  'difficulty', 'feedback', 'inference_mode')},
             'trace_start': t['start'], **{k: t[k] for k in ('stop_reason', 'llm_calls', 'readable_reasoning_calls',
                                                            'run_id', 'log_id')},
-            'match': how, 'path': path, 'raw_path': folder}
+            'match': how, 'ambiguous': ambiguous, 'path': path, 'raw_path': folder}
 
 
 def to_csv(rows, fields):
@@ -213,6 +215,9 @@ def readme(rows, n_evals):
         'Checked on 669 traces whose eval was known: all 669 matched the right eval and side.', '',
         'At most one trace is kept per eval side. Traces whose eval is not completed on the Router, offline '
         'evals and policy-server tests are left out.', '',
+        '`ambiguous` is true for a `time+task` match when another eval also fitted it (same robot, model and '
+        'task, started within 40 minutes), or another trace fitted the same eval side. It is matched to the '
+        'latest eval that fitted, which may be the wrong one.', '',
         '## traces.csv columns', '',
         '`result` is won, lost or tie for this trace\'s side. `partial_success`, `confidence`, `difficulty`, '
         '`evaluator` and `feedback` are the evaluator\'s, from the Router. `policy` / `opponent` are the Router '
@@ -252,8 +257,9 @@ def main():
     print(f'{len(changed)} raw traces new or changed since the last run')
 
     matched = match(traces, evals)
-    wanted = {f: trace_folder(evals[e], side, traces[f]['model']) for f, (e, side, _) in matched.items()}
-    rows = sorted((trace_row(traces[f], evals[e], side, how, wanted[f], f) for f, (e, side, how) in matched.items()),
+    wanted = {f: trace_folder(evals[e], side, traces[f]['model']) for f, (e, side, *_) in matched.items()}
+    rows = sorted((trace_row(traces[f], evals[e], side, how, amb, wanted[f], f)
+                   for f, (e, side, how, amb) in matched.items()),
                   key=lambda r: (r['robot'], r['eval_time'], r['side']))
     by_eval = {}
     for r in rows:
@@ -261,7 +267,8 @@ def main():
     eval_rows = [{**evals[e], 'trace_a': paths.get('A', ''), 'trace_b': paths.get('B', '')}
                  for e, paths in sorted(by_eval.items(), key=lambda kv: evals[kv[0]]['eval_time'])]
     print('matched:', ', '.join(f'{b} {n}' for b, n in sorted(Counter(r['robot'] for r in rows).items())),
-          f'({len(rows)} traces, {len(by_eval)} evals);', Counter(r['match'] for r in rows))
+          f'({len(rows)} traces, {len(by_eval)} evals);', dict(Counter(r['match'] for r in rows)),
+          f"{sum(r['ambiguous'] for r in rows)} ambiguous")
 
     tables = {'traces.csv': to_csv(rows, TRACE_FIELDS),
               'traces.jsonl': ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows),
