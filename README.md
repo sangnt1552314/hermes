@@ -70,8 +70,9 @@ python3 upload_llm_traces.py --capture on
 ## filter_llm_traces.py
 
 Copies the traces that belong to a completed Router eval into a second private
-dataset (the raw dataset's name plus `-filtered`), sorted by robot, day and
-eval, with the Router's result for each side. GitHub Actions runs it every 6
+dataset (the raw dataset's name plus `-filtered`), as
+`<robot>/<model>/<date>_<time>_ev-xxxxxxxx_<side>/`, with the Router's result
+in each trace's `eval.json`. GitHub Actions runs it every 6
 hours. Each run copies only what is new.
 
 Its settings are repo secrets (`HF_TOKEN`, `RAW_TRACES_REPO`,

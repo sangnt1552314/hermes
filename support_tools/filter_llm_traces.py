@@ -14,9 +14,9 @@ The filtered dataset is the raw one's name plus "-filtered". Its layout (private
   README.md             counts per robot and model, how traces were matched, the columns
   traces.csv, .jsonl    one row per trace, with its eval's Router result for its side
   evals.csv             one row per eval: the Router export row and the paths of its A and B traces
-  <robot>/<YYYY-MM-DD>/<HHMMSS>_ev-xxxxxxxx/     one eval, named by when it started
-      eval.json         the Router export row
-      A_<model>/, B_<model>/   summary.md, session.json, timeline.jsonl, calls.jsonl, transcript.jsonl
+  <robot>/<model>/<YYYY-MM-DD>_<HHMMSS>_ev-xxxxxxxx_<side>/    one trace, named by when its eval started;
+      eval.json         the Router export row     both sides of an eval share the date, time and eval ID
+      summary.md, session.json, timeline.jsonl, calls.jsonl, transcript.jsonl   (copied from the raw dataset)
   state.json            what has been copied, so each run copies only new or changed traces
 
 Settings come from the environment (GitHub Actions secrets), else from hermes/.env, which git ignores:
@@ -152,14 +152,15 @@ def match(traces, evals):
     return {folder: (eval_id, side, how) for (eval_id, side), (folder, how) in claims.items()}
 
 
-def eval_folder(e):
+def trace_folder(e, side, model):
     local = dt.datetime.fromtimestamp(when(e['eval_time']), LOCAL)
-    return f"{e['robot']}/{local:%Y-%m-%d}/{local:%H%M%S}_ev-{e['evaluation_id'].split('_')[-1][:8]}"
+    return f"{e['robot']}/{model}/{local:%Y-%m-%d_%H%M%S}_ev-{e['evaluation_id'].split('_')[-1][:8]}_{side}"
 
 
 def trace_row(t, e, side, how, path, folder):
     other = 'B' if side == 'A' else 'A'
-    return {'robot': e['robot'], 'eval_date': path.split('/')[1], 'eval_time': e['eval_time'],
+    return {'robot': e['robot'], 'eval_date': f"{dt.datetime.fromtimestamp(when(e['eval_time']), LOCAL):%Y-%m-%d}",
+            'eval_time': e['eval_time'],
             'eval_id': e['evaluation_id'], 'side': side, 'model': t['model'], 'policy': e[f'policy_{side.lower()}'],
             'opponent': e[f'policy_{other.lower()}'],
             'result': 'tie' if e['winner'] == 'tie' else 'won' if e['winner'] == side else 'lost',
@@ -200,9 +201,10 @@ def readme(rows, n_evals):
         '## Layout', '', '```',
         'traces.csv, traces.jsonl   one row per trace, with its eval\'s result for its side',
         'evals.csv                  one row per eval: the Router export row, and its trace_a / trace_b paths',
-        '<robot>/<YYYY-MM-DD>/<HHMMSS>_ev-xxxxxxxx/    one eval, named by when it started (UTC+8)',
-        '    eval.json              the Router export row',
-        '    A_<model>/, B_<model>/ summary.md, session.json, timeline.jsonl, calls.jsonl, transcript.jsonl',
+        '<robot>/<model>/<YYYY-MM-DD>_<HHMMSS>_ev-xxxxxxxx_<side>/   one trace; date and time are when its eval '
+        'started (UTC+8), so both sides of an eval share them and the eval ID',
+        '    eval.json              the eval\'s Router export row (both policies, winner, scores, evaluator)',
+        '    summary.md, session.json, timeline.jsonl, calls.jsonl, transcript.jsonl   copied from the raw dataset',
         '```', '',
         '## How traces were matched to evals', '',
         '- `station`: the station\'s uploader knew the eval (the trace\'s session.json has its ID).',
@@ -250,13 +252,13 @@ def main():
     print(f'{len(changed)} raw traces new or changed since the last run')
 
     matched = match(traces, evals)
-    wanted = {f: f"{eval_folder(evals[e])}/{side}_{traces[f]['model']}" for f, (e, side, _) in matched.items()}
+    wanted = {f: trace_folder(evals[e], side, traces[f]['model']) for f, (e, side, _) in matched.items()}
     rows = sorted((trace_row(traces[f], evals[e], side, how, wanted[f], f) for f, (e, side, how) in matched.items()),
                   key=lambda r: (r['robot'], r['eval_time'], r['side']))
     by_eval = {}
     for r in rows:
         by_eval.setdefault(r['eval_id'], {})[r['side']] = r['path']
-    eval_rows = [{**evals[e], 'trace_a': paths.get('A', ''), 'trace_b': paths.get('B', ''), 'folder': eval_folder(evals[e])}
+    eval_rows = [{**evals[e], 'trace_a': paths.get('A', ''), 'trace_b': paths.get('B', '')}
                  for e, paths in sorted(by_eval.items(), key=lambda kv: evals[kv[0]]['eval_time'])]
     print('matched:', ', '.join(f'{b} {n}' for b, n in sorted(Counter(r['robot'] for r in rows).items())),
           f'({len(rows)} traces, {len(by_eval)} evals);', Counter(r['match'] for r in rows))
@@ -274,49 +276,47 @@ def main():
         return
 
     copied = state['copied']
-    todo = [f for f in wanted if copied.get(f) != {'path': wanted[f], 'blobs': folders[f]}]
-    deletes = [CommitOperationDelete(copied[f]['path'] + '/', is_folder=True) for f in list(copied)
+    state.pop('evals', None)  # left by the earlier per-eval layout
+    eval_text = {f: json.dumps(evals[matched[f][0]], ensure_ascii=False, indent=2) for f in wanted}
+
+    def record(f):
+        return {'path': wanted[f], 'blobs': folders[f], 'eval': hashlib.sha256(eval_text[f].encode()).hexdigest()}
+    todo = [f for f in wanted if copied.get(f) != record(f)]
+    deletes = [CommitOperationDelete(copied[f]['path'] + '/', is_folder=True) for f in copied
                if f not in wanted or copied[f]['path'] != wanted[f]]
-    for f in list(copied):
-        if f not in wanted:
-            del copied[f]
-    new_evals = {}  # eval ID -> where its eval.json is, and a hash of it
-    for e in by_eval:
-        text = json.dumps(evals[e], ensure_ascii=False, indent=2)
-        new_evals[e] = {'path': f'{eval_folder(evals[e])}/eval.json', 'hash': hashlib.sha256(text.encode()).hexdigest(),
-                        'text': text}
-    eval_ops = [CommitOperationAdd(v['path'], v.pop('text').encode()) for e, v in new_evals.items()
-                if state['evals'].get(e) != {k: v[k] for k in ('path', 'hash')}]
-    for v in new_evals.values():
-        v.pop('text', None)
-    deletes += [CommitOperationDelete(v['path']) for e, v in state['evals'].items()
-                if (new_evals.get(e) or {}).get('path') != v['path']]
+    for f in [f for f in copied if f not in wanted]:
+        del copied[f]
     tables_hash = hashlib.sha256(json.dumps(tables, sort_keys=True).encode()).hexdigest()
-    if not (todo or deletes or eval_ops) and state.get('tables') == tables_hash:
+    if not (todo or deletes) and state.get('tables') == tables_hash:
         print('nothing new')
         return
 
-    def files(f):
-        return [(f'{wanted[f]}/{name}', hf_hub_download(RAW, f'{f}/{name}', repo_type='dataset', revision=revision))
-                for name in TRACE_FILES if name in folders[f]]
+    def operations(f):
+        """eval.json, and the raw trace files too unless only the eval's Router row changed."""
+        ops = [CommitOperationAdd(f'{wanted[f]}/eval.json', eval_text[f].encode())]
+        old = copied.get(f) or {}
+        if old.get('path') != wanted[f] or old.get('blobs') != folders[f]:
+            ops += [CommitOperationAdd(f'{wanted[f]}/{name}',
+                                       hf_hub_download(RAW, f'{f}/{name}', repo_type='dataset', revision=revision))
+                    for name in TRACE_FILES if name in folders[f]]
+        return ops
     for i in range(0, len(todo), BATCH):
         batch = todo[i:i + BATCH]
         with ThreadPoolExecutor(16) as pool:
-            ops = [CommitOperationAdd(path, local) for pairs in pool.map(files, batch) for path, local in pairs]
+            ops = [op for group in pool.map(operations, batch) for op in group]
         for f in batch:
-            copied[f] = {'path': wanted[f], 'blobs': folders[f]}
+            copied[f] = record(f)
         ops += deletes + [CommitOperationAdd('state.json', json.dumps(state).encode())]
         deletes = []
         api.create_commit(FILTERED, repo_type='dataset', operations=ops,
                           commit_message=f'Copy {len(batch)} trace(s)')
         print(f'copied {min(i + BATCH, len(todo))} of {len(todo)} trace(s)')
-    state['tables'], state['evals'] = tables_hash, new_evals
-    ops = deletes + eval_ops + [CommitOperationAdd(n, t.encode()) for n, t in tables.items()]
+    state['tables'] = tables_hash
+    ops = deletes + [CommitOperationAdd(n, t.encode()) for n, t in tables.items()]
     ops.append(CommitOperationAdd('state.json', json.dumps(state).encode()))
     api.create_commit(FILTERED, repo_type='dataset', operations=ops,
                       commit_message=f'Update tables: {len(rows)} traces, {len(by_eval)} evals')
     print(f'updated the filtered dataset: {len(rows)} traces, {len(by_eval)} evals')
-
 
 if __name__ == '__main__':
     main()
