@@ -106,15 +106,49 @@ def iso(t):
 
 # ---------- matching a run_id to the Client's eval recording ----------
 
-def eval_roots(client):
-    """Where the Client keeps its evals: its default eval_runs, local/eval_runs, and the evaluation_dir of any of
-    its configs, all relative to the Client folder (as the Client's own scripts read them)."""
-    dirs = {'eval_runs', 'local/eval_runs'}
-    for config in (client / 'configs').glob('*.yaml'):
-        m = re.search(r'^evaluation_dir:\s*["\']?([^"\'#\s]+)', config.read_text(errors='ignore'), re.M)
-        if m:
-            dirs.add(m.group(1))
-    return [client / d for d in sorted(dirs)]
+SKIP_DIRS = {'node_modules', '__pycache__', 'site-packages', 'agent-logs', 'hermes'}
+REWALK_S = 15 * 60  # how often to search the station folder again for new eval folders
+_eval_roots = {'at': 0.0, 'roots': set(), 'log': None}
+
+
+def is_eval_manifest(path):
+    try:
+        return bool((json.loads(path.read_text()).get('assignment') or {}).get('runs'))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def find_eval_roots(top, max_depth=5):
+    """Folders holding Client eval folders (<root>/<eval_id>/manifest.json, listing the eval's runs), wherever the
+    Client saved them under top: it puts them in its evaluation_dir, resolved from the folder it was started in.
+    Skips hidden folders, virtualenvs and conda envs, and does not look inside an eval folder (its runs hold the
+    camera images)."""
+    roots = set()
+    for folder, subdirs, files in os.walk(top):
+        here = Path(folder)
+        depth = len(here.relative_to(top).parts)
+        if depth and 'manifest.json' in files and is_eval_manifest(here / 'manifest.json'):
+            roots.add(here.parent)
+            subdirs[:] = []
+        elif depth >= max_depth or 'pyvenv.cfg' in files or 'conda-meta' in subdirs:
+            subdirs[:] = []
+        else:
+            subdirs[:] = [d for d in subdirs if not d.startswith('.') and d not in SKIP_DIRS]
+    return roots
+
+
+def client_eval_roots():
+    """The eval folders' parents under the station folder, plus any evaluation_dir a Client config points at
+    (it may be outside the station folder). Searched again every REWALK_S; new evals in known folders show at once."""
+    if time.time() - _eval_roots['at'] > REWALK_S:
+        client = HERE / 'robocolosseum-client'
+        roots = find_eval_roots(HERE)
+        for config in (client / 'configs').glob('*.yaml'):
+            m = re.search(r'^evaluation_dir:\s*["\']?([^"\'#\s]+)', config.read_text(errors='ignore'), re.M)
+            if m and (client / m.group(1)).is_dir():
+                roots.add((client / m.group(1)).resolve())
+        _eval_roots.update(at=time.time(), roots={r.resolve() for r in roots})
+    return sorted(_eval_roots['roots'])
 
 
 def eval_index(eval_root):
@@ -828,8 +862,8 @@ def parse_args():
     p.add_argument('--interval', type=int, default=120, help='seconds between checks for new traces (default 120)')
     p.add_argument('--agent-logs', type=Path, default=HERE / 'robocolosseum-policy-server/agent-logs')
     p.add_argument('--eval-runs', type=Path, action='append',
-                   help="a Client eval folder (repeatable; default: the Client's eval_runs, local/eval_runs and "
-                        "each config's evaluation_dir)")
+                   help='a folder holding Client eval folders (repeatable; default: found by searching this '
+                        "folder for the evals' manifest.json, plus each Client config's evaluation_dir)")
     p.add_argument('--capture', choices=('on', 'off'),
                    help='turn wire capture and readable reasoning in the Policy Server on or off, then exit '
                         '(default: on; applies from its next start)')
@@ -858,10 +892,16 @@ def upload_pass(args, connection, state, first):
         return 0
     since = dt.datetime.strptime(args.since, '%Y-%m-%d').timestamp() if args.since else None
     repo_state = state.setdefault(args.repo or '(dry-run)', {})
-    runs = {}
-    for root in args.eval_runs or eval_roots(HERE / 'robocolosseum-client'):
+    runs, found = {}, []
+    for root in args.eval_runs or client_eval_roots():
         if root.is_dir():
-            runs.update(eval_index(root))
+            in_root = eval_index(root)
+            runs.update(in_root)
+            found.append(f'{os.path.relpath(root, HERE)} ({len(in_root)})')
+    where = f"Client evals: {len(runs)} runs in {', '.join(found) or 'no eval folder found'}"
+    if where != _eval_roots['log']:  # say where they are at the start and whenever it changes
+        print(where)
+        _eval_roots['log'] = where
     staging = args.keep_staging.resolve() if args.keep_staging else Path(tempfile.mkdtemp(prefix='llm-traces-'))
     staging.mkdir(parents=True, exist_ok=True)
     rows, skipped = [], {'unchanged': 0, 'no wire capture': 0, 'filtered': 0, 'nothing to upload': 0, 'too new': 0}

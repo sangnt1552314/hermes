@@ -56,6 +56,11 @@ journalctl --user -u hermes-trace-upload.service -f    # follow its log (Ctrl-C 
 ls <station folder>/hermes/logs/                       # the same log, one file per start
 ```
 
+The log says where it found the Client's evals, for example
+`Client evals: 412 runs in robocolosseum-client/eval_runs (412)`. It searches
+the station folder for them. If it says `no eval folder found`, traces go up
+without their eval.
+
 After the policy server restarts, its output shows a line starting with
 `[hermes] wire capture and readable reasoning on`.
 
