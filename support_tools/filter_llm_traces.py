@@ -6,7 +6,8 @@ Track export, and keeps each trace it can tie to a completed eval:
 
   station     the station's uploader already knew the eval (the trace's session.json has its ID)
   time+task   same robot; the model is the Router policy on side A or B; the eval started at most
-              40 min before the trace's first LLM call; its task is the trace's goal, word for word
+              40 min before the trace's first LLM call, and its result was submitted after that call; its task
+              is the trace's goal, word for word
 
 At most one trace is kept per eval side: a station match first, else the latest trace. A time+task match is
 flagged ambiguous when another eval also fitted it, or another trace fitted the same eval side.
@@ -141,9 +142,11 @@ def match(traces, evals):
                 found.append((1, start, folder, t['station_eval'], t['station_side'], 'station', 1))
             continue  # its eval is known but not completed on the Router (yet)
         policy = t['model'].replace('.', '-') + '-' + t['robot'].replace('_', '-')
+        # The trace starts before the eval's result was submitted: this keeps out a run of a lost eval (one that never
+        # reached the Router) held just after a completed eval with the same model and task.
         fits = [c for c in by_policy.get((t['robot'], policy), [])
-                if start - BEFORE_S <= c[0] <= start + AFTER_S and t['goal']
-                and words(evals[c[2]]['instruction']) == words(t['goal'])]
+                if start - BEFORE_S <= c[0] <= start + AFTER_S and start < when(evals[c[2]]['created_utc'])
+                and t['goal'] and words(evals[c[2]]['instruction']) == words(t['goal'])]
         if fits:
             _, side, eval_id = max(fits)  # the latest eval that started before the trace
             found.append((0, start, folder, eval_id, side, 'time+task', len(fits)))
@@ -211,12 +214,13 @@ def readme(rows, n_evals):
         '## How traces were matched to evals', '',
         '- `station`: the station\'s uploader knew the eval (the trace\'s session.json has its ID).',
         '- `time+task`: same robot, the model is the Router policy on side A or B, the eval started at most '
-        '40 minutes before the trace\'s first LLM call, and its task is the trace\'s goal, word for word. '
+        '40 minutes before the trace\'s first LLM call, its result was submitted after that call, and its task '
+        'is the trace\'s goal, word for word. '
         'Checked on 669 traces whose eval was known: all 669 matched the right eval and side.', '',
         'At most one trace is kept per eval side. Traces whose eval is not completed on the Router, offline '
         'evals and policy-server tests are left out.', '',
         '`ambiguous` is true for a `time+task` match when another eval also fitted it (same robot, model and '
-        'task, started within 40 minutes), or another trace fitted the same eval side. It is matched to the '
+        'task, started within 40 minutes, not yet submitted), or another trace fitted the same eval side. It is matched to the '
         'latest eval that fitted, which may be the wrong one.', '',
         '## traces.csv columns', '',
         '`result` is won, lost or tie for this trace\'s side. `partial_success`, `confidence`, `difficulty`, '
