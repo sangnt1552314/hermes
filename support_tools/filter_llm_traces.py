@@ -289,8 +289,9 @@ def main():
     def record(f):
         return {'path': wanted[f], 'blobs': folders[f], 'eval': hashlib.sha256(eval_text[f].encode()).hexdigest()}
     todo = [f for f in wanted if copied.get(f) != record(f)]
+    targets = set(wanted.values())  # a raw trace renamed upstream keeps its path here: never delete one in use
     deletes = [CommitOperationDelete(copied[f]['path'] + '/', is_folder=True) for f in copied
-               if f not in wanted or copied[f]['path'] != wanted[f]]
+               if (f not in wanted or copied[f]['path'] != wanted[f]) and copied[f]['path'] not in targets]
     for f in [f for f in copied if f not in wanted]:
         del copied[f]
     tables_hash = hashlib.sha256(json.dumps(tables, sort_keys=True).encode()).hexdigest()

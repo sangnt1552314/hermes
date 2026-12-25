@@ -56,10 +56,29 @@ journalctl --user -u hermes-trace-upload.service -f    # follow its log (Ctrl-C 
 ls <station folder>/hermes/logs/                       # the same log, one file per start
 ```
 
-The log says where it found the Client's evals, for example
-`Client evals: 412 runs in robocolosseum-client/eval_runs (412)`. It searches
-the station folder for them. If it says `no eval folder found`, traces go up
-without their eval.
+The log says what it found, for example:
+
+```
+Policy Server logs: robocolosseum-policy-server/agent-logs
+Client evals: robocolosseum-client/eval_runs (412 runs)
+Policy Server environments (capture hook): /home/<user>/miniconda3/envs/colosseum-policy
+```
+
+It finds these itself, by searching the station folder (any repo names, any
+folder the client or policy server was started from, folders set in their
+configs) and conda for a Python environment with the policy server. If
+something is elsewhere, give it at setup; the service keeps it:
+
+```bash
+python3 upload_llm_traces.py --agent-logs /data/agent-logs --eval-runs /data/eval_runs --policy-venv ~/envs/policy
+```
+
+If it says `Client evals: none found`, traces go up without their eval.
+
+Each trace goes to one folder in the dataset and is updated there, never
+duplicated. A trace uploaded without its eval moves from `..._x_no-eval` to
+its eval's name once the eval is found. Stations upload at most 100 traces per
+commit and merge each other's index rows when they commit at the same time.
 
 After the policy server restarts, its output shows a line starting with
 `[hermes] wire capture and readable reasoning on`.

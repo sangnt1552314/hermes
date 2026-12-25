@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Upload the LLM policies' reasoning traces to a private Hugging Face dataset repo.
 
-Every LLM trial the Policy Server runs leaves, in robocolosseum-policy-server/agent-logs/:
+Every LLM trial the Policy Server runs leaves, in its LLM log folder (agent-logs/, found by searching this folder):
   <log_id>.json                          the session record, with the Router run_id
   wire/<log_id>/trial-e0/calls.jsonl     every raw request/response (needs wire_capture: true)
   wire/<log_id>/blobs/                   the camera images sent to the LLM
@@ -32,6 +32,12 @@ minutes, so traces go up shortly after each trial ends; a trace goes up again wh
 outcome later. Nothing already on Hugging Face is pushed again: at each start it reads the repo's
 index.jsonl first. Running it again with no options is safe (it refreshes and restarts the service).
 
+It finds what it needs by searching the folder it is in (put it in the folder holding the Policy Server and
+the Client): the Policy Server's LLM log folders, the Client's eval folders (by their manifest.json), and
+every Python environment with the Policy Server installed (a virtualenv there, or conda). Its log says what it
+found. If something is elsewhere, set it up with --agent-logs, --eval-runs or --policy-venv: the service keeps
+the options it was set up with (run it again with the same options to keep them).
+
     python upload_llm_traces.py              # set up and start the boot service (once is enough)
     python upload_llm_traces.py --service    # keep uploading in this terminal instead (Ctrl-C stops)
     python upload_llm_traces.py --uninstall-service
@@ -42,11 +48,11 @@ index.jsonl first. Running it again with no options is safe (it refreshes and re
 
 The Policy Server saves no raw LLM calls by itself (it builds its agents with wire_capture=False). This
 script turns that on, without editing any Policy Server file: it puts hermes_capture.py and hermes_capture.pth
-into the Policy Server's virtualenv (robocolosseum-policy-server/.venv; --policy-venv to change). With them,
+into each Python environment with the Policy Server (found as above; --policy-venv to choose). With them,
 every LLM agent records its calls, and asks for readable reasoning: OpenAI reasoning summaries
 (reasoning.summary=auto) and Anthropic summarized thinking (thinking.display=summarized). It applies from the
 next Policy Server start. It is on unless turned off with --capture off, and the service puts the hook back
-if the virtualenv is rebuilt.
+if an environment is rebuilt.
 
 The first run creates hermes/ next to this script: hermes/venv (a virtualenv with huggingface_hub,
 made once and reused), hermes/logs/ (one log per start) and hermes/uploads.json (what was uploaded
@@ -66,7 +72,9 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -81,6 +89,9 @@ STATE_FILE = HERMES / 'uploads.json'
 KEY_URL = os.environ.get('HF_KEY_URL', 'http://tsang-key-network:9170/')
 REQUIREMENTS = ['huggingface_hub>=1.0,<2']
 DEFAULT_REPO_NAME = 'robocolosseum-llm-traces'
+STATION = socket.gethostname()  # which station a trace came from
+STAMP_VERSION = 2  # bump to make every station upload its traces again (2: robot and station in the index)
+MAX_PER_COMMIT = 100  # traces per commit; the rest go up at the next checks
 # Provider keys that must never leave this machine; a staged trace containing one is not uploaded.
 # A key stands on its own: not inside a longer token such as the base64 of encrypted reasoning.
 SECRET = re.compile(r'(?<![A-Za-z0-9_+/=-])(sk-(?:or-|proj-|ant-)?[A-Za-z0-9_-]{20,200}|AIza[0-9A-Za-z_-]{30,60}'
@@ -104,51 +115,109 @@ def iso(t):
     return dt.datetime.fromtimestamp(t).astimezone().isoformat(timespec='milliseconds') if t is not None else None
 
 
-# ---------- matching a run_id to the Client's eval recording ----------
+# ---------- finding the Policy Server and the Client on this station ----------
+# Both write their files relative to the folder they were started in, and stations differ (repo names, uv or
+# conda, custom log or eval folders). So nothing is assumed: the station folder (where this script is) is searched.
 
-SKIP_DIRS = {'node_modules', '__pycache__', 'site-packages', 'agent-logs', 'hermes'}
-REWALK_S = 15 * 60  # how often to search the station folder again for new eval folders
-_eval_roots = {'at': 0.0, 'roots': set(), 'log': None}
+SKIP_DIRS = {'node_modules', '__pycache__', 'site-packages', 'hermes'}
+REWALK_S = 15 * 60  # how often to search again, for folders that appear later
+_found = {'at': 0.0, 'evals': set(), 'logs': set(), 'envs': set(), 'said': None}
 
 
-def is_eval_manifest(path):
+def read_json(path):
     try:
-        return bool((json.loads(path.read_text()).get('assignment') or {}).get('runs'))
-    except (OSError, ValueError, AttributeError):
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def is_eval_folder(folder):
+    """A Client eval folder: its manifest.json lists the eval's runs."""
+    m = read_json(folder / 'manifest.json')
+    return isinstance(m, dict) and isinstance(m.get('assignment'), dict) and bool(m['assignment'].get('runs'))
+
+
+def is_agent_logs(folder, subdirs, files):
+    """A Policy Server LLM log folder: session records next to transcripts/ or wire/."""
+    if not {'transcripts', 'wire'} & set(subdirs):
         return False
+    for name in files:
+        record = read_json(folder / name) if name.endswith('.json') else None
+        if isinstance(record, dict) and 'robot_type' in record and 'model' in record:
+            return True
+    return False
 
 
-def find_eval_roots(top, max_depth=5):
-    """Folders holding Client eval folders (<root>/<eval_id>/manifest.json, listing the eval's runs), wherever the
-    Client saved them under top: it puts them in its evaluation_dir, resolved from the folder it was started in.
-    Skips hidden folders, virtualenvs and conda envs, and does not look inside an eval folder (its runs hold the
-    camera images)."""
-    roots = set()
+def has_policy_server(env):
+    """A Python environment (virtualenv or conda) with colosseum_policy_server installed."""
+    return any(next(site.glob('colosseum_policy_server*'), None) for site in Path(env).glob('lib/python3*/site-packages'))
+
+
+def scan_station(top, max_depth=5):
+    """The Client's eval folders' parents, the Policy Server's LLM log folders and the Python environments with
+    the Policy Server, under top. Skips hidden folders (not a hidden virtualenv such as .venv), and does not look
+    inside what it finds (an eval folder's runs hold the camera images)."""
+    evals, logs, envs = set(), set(), set()
     for folder, subdirs, files in os.walk(top):
         here = Path(folder)
         depth = len(here.relative_to(top).parts)
-        if depth and 'manifest.json' in files and is_eval_manifest(here / 'manifest.json'):
-            roots.add(here.parent)
-            subdirs[:] = []
-        elif depth >= max_depth or 'pyvenv.cfg' in files or 'conda-meta' in subdirs:
-            subdirs[:] = []
-        else:
-            subdirs[:] = [d for d in subdirs if not d.startswith('.') and d not in SKIP_DIRS]
-    return roots
+        if depth and 'manifest.json' in files and is_eval_folder(here):
+            evals.add(here.parent)
+        elif is_agent_logs(here, subdirs, files):
+            logs.add(here)
+        elif 'pyvenv.cfg' in files or 'conda-meta' in subdirs:
+            if has_policy_server(here):
+                envs.add(here)
+        elif depth < max_depth:
+            subdirs[:] = [d for d in subdirs if d not in SKIP_DIRS
+                          and (not d.startswith('.') or (here / d / 'pyvenv.cfg').is_file())]
+            continue
+        subdirs[:] = []
+    return evals, logs, envs
 
 
-def client_eval_roots():
-    """The eval folders' parents under the station folder, plus any evaluation_dir a Client config points at
-    (it may be outside the station folder). Searched again every REWALK_S; new evals in known folders show at once."""
-    if time.time() - _eval_roots['at'] > REWALK_S:
-        client = HERE / 'robocolosseum-client'
-        roots = find_eval_roots(HERE)
-        for config in (client / 'configs').glob('*.yaml'):
-            m = re.search(r'^evaluation_dir:\s*["\']?([^"\'#\s]+)', config.read_text(errors='ignore'), re.M)
-            if m and (client / m.group(1)).is_dir():
-                roots.add((client / m.group(1)).resolve())
-        _eval_roots.update(at=time.time(), roots={r.resolve() for r in roots})
-    return sorted(_eval_roots['roots'])
+def conda_envs():
+    """Conda environments with the Policy Server: from conda's own list of environments and the usual folders."""
+    home, paths = Path.home(), set()
+    registry = home / '.conda/environments.txt'
+    if registry.is_file():
+        paths |= {Path(line.strip()) for line in registry.read_text().splitlines() if line.strip()}
+    for base in [home / b for b in ('miniconda3', 'anaconda3', 'miniforge3', 'mambaforge', 'micromamba')] + \
+            [Path(b) for b in ('/opt/conda', '/opt/miniconda3', '/opt/anaconda3', '/opt/miniforge3')]:
+        paths |= {base, *base.glob('envs/*')}
+    return {p for p in paths if p.is_dir() and has_policy_server(p)}
+
+
+def configured(key):
+    """The folders a key in a Client or Policy Server config names (they may be outside the station folder)."""
+    for config in HERE.glob('*/configs/*.yaml'):
+        for value in re.findall(rf'^\s*{key}:\s*["\']?([^"\'#\s]+)', config.read_text(errors='ignore'), re.M):
+            if (config.parent.parent / value).is_dir():
+                yield config.parent.parent / value
+
+
+def found():
+    """What this station has, searched again every REWALK_S (new evals in known folders show at once)."""
+    if time.time() - _found['at'] > REWALK_S:
+        evals, logs, envs = scan_station(HERE)
+        evals |= set(configured('evaluation_dir'))
+        for folder in configured('log_dir'):  # only an LLM log folder (not the supervisor's own logs)
+            logs |= scan_station(folder, max_depth=0)[1]
+        _found.update(at=time.time(), evals={p.resolve() for p in evals}, logs={p.resolve() for p in logs},
+                      envs={p.resolve() for p in envs | conda_envs()})
+    return _found
+
+
+def eval_dirs(args):
+    return [Path(p) for p in args.eval_runs] if args.eval_runs else sorted(found()['evals'])
+
+
+def agent_log_dirs(args):
+    return [Path(p) for p in args.agent_logs] if args.agent_logs else sorted(found()['logs'])
+
+
+def policy_envs(args):
+    return [Path(p) for p in args.policy_venv] if args.policy_venv else sorted(found()['envs'])
 
 
 def eval_index(eval_root):
@@ -411,15 +480,18 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
     name = model.get('name') or 'unknown-model'
     start = trace_start(meta_path, calls)
     local = dt.datetime.fromtimestamp(start)
-    rel = known_path or (f"traces/{local:%Y-%m-%d}/{local:%H%M%S}_{name}_{(ev or {}).get('side') or 'x'}"
-                         f"_{short_id((ev or {}).get('eval_id'))}")
+    fresh = (f"traces/{local:%Y-%m-%d}/{local:%H%M%S}_{name}_{(ev or {}).get('side') or 'x'}"
+             f"_{short_id((ev or {}).get('eval_id'))}")
+    # A trace keeps its folder, except that it moves out of x_no-eval once its eval is found.
+    moved_from = known_path if known_path and ev and '_x_no-eval' in known_path else None
+    rel = known_path if known_path and not moved_from else fresh
     folder = dest / rel
     if folder.exists():  # two sessions in the same second: keep them apart
         rel, folder = f'{rel}_{log_id[:8]}', dest / f'{rel}_{log_id[:8]}'
     folder.mkdir(parents=True, exist_ok=True)
     ev_public = {k: v for k, v in ev.items() if k != 'run_dir'} if ev else None
     session = {
-        'log_id': log_id, 'run_id': run_id, 'start_time': iso(start), 'model': model,
+        'log_id': log_id, 'run_id': run_id, 'start_time': iso(start), 'station': STATION, 'model': model,
         'api_base_url': meta.get('api_base_url'), 'robot_type': meta.get('robot_type'),
         'stop_reason': meta.get('stop_reason'), 'stop_step': meta.get('stop_step'),
         'stop_detail': meta.get('stop_detail'), 'hindsight': md.get('hindsight'), 'llm_usage': md.get('llm_usage'),
@@ -429,7 +501,8 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
         'calls_with_encrypted_reasoning_only': sum(1 for r in tl if r['reasoning_encrypted'] and not r['reasoning']),
         'has_wire_capture': bool(wire),
     }
-    row = {'start_time': iso(start), 'date': f'{local:%Y-%m-%d}', 'model': name,
+    row = {'start_time': iso(start), 'date': f'{local:%Y-%m-%d}', 'model': name, 'robot': meta.get('robot_type'),
+           'station': STATION, 'moved_from': moved_from,
            'side': (ev or {}).get('side'), 'eval_id': (ev or {}).get('eval_id'), 'offline': (ev or {}).get('offline'),
            'instruction': (ev or {}).get('instruction'), 'scene': (ev or {}).get('scene'),
            'outcome': json.dumps((ev or {}).get('outcome')) if (ev or {}).get('outcome') is not None else None,
@@ -454,14 +527,14 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
             raise ValueError(f'{log_id}: looks like it contains an API key; not uploaded')
     # What decides whether it must go up again: the session record, the eval details (an outcome is
     # often added after the trial), whether the recording could be aligned, and images.
-    stamp = hashlib.sha256(json.dumps([meta_path.stat().st_mtime, ev_public, bool(align), with_images],
+    stamp = hashlib.sha256(json.dumps([meta_path.stat().st_mtime, ev_public, bool(align), with_images, STAMP_VERSION],
                                       sort_keys=True, default=str).encode()).hexdigest()[:16]
     return row, stamp
 
 
 # ---------- the repo's index and README ----------
 
-INDEX_FIELDS = ['start_time', 'date', 'model', 'side', 'eval_id', 'offline', 'instruction', 'scene', 'outcome',
+INDEX_FIELDS = ['start_time', 'date', 'model', 'robot', 'station', 'side', 'eval_id', 'offline', 'instruction', 'scene', 'outcome',
                 'stop_reason', 'llm_calls', 'readable_reasoning_calls', 'path', 'run_id', 'log_id']
 
 
@@ -482,10 +555,10 @@ def write_index(rows, dest):
     tz = dt.datetime.now().astimezone().strftime('%Z (UTC%z)')
     readme = ['---', 'configs:', '- config_name: index', '  data_files: index.csv', '---', '',
               '# RoboColosseum LLM reasoning traces', '',
-              f'Uploaded by upload_llm_traces.py from the YAM eval station. {len(rows)} traces, last update '
+              f'Uploaded by upload_llm_traces.py from the eval stations. {len(rows)} traces, last update '
               f'{dt.datetime.now().astimezone().isoformat(timespec="seconds")}. Times are station time, {tz}.', '',
               '## Layout', '', '```',
-              'index.csv / index.jsonl          one row per trace: time, model, side, eval, task, outcome, path',
+              'index.csv / index.jsonl          one row per trace: time, model, robot, station, side, eval, task, outcome, path',
               'traces/<date>/<HHMMSS>_<model>_<side>_<eval>/',
               '    summary.md                    readable overview and per-call timeline (reasoning, tools, frame)',
               '    session.json                  run, eval and model details; how times map to the recording',
@@ -501,9 +574,9 @@ def write_index(rows, dest):
         counts = by_date[date]
         readme.append(f'| {date} | ' + ' | '.join(str(counts.get(m, '')) for m in models)
                       + f' | {sum(counts.values())} |')
-    readme += ['', '## Latest traces', '', '| time | model | side | task | path |', '|---|---|---|---|---|']
+    readme += ['', '## Latest traces', '', '| time | model | robot | side | task | path |', '|---|---|---|---|---|---|']
     for r in rows[::-1][:30]:
-        readme.append(f"| {r['start_time'][:19].replace('T', ' ')} | {r['model']} | {r['side'] or '-'} "
+        readme.append(f"| {r['start_time'][:19].replace('T', ' ')} | {r['model']} | {r.get('robot') or '-'} | {r['side'] or '-'} "
                       f"| {md_cell(r['instruction'], 60)} | [{r['path']}]({r['path']}/summary.md) |")
     (dest / 'README.md').write_text('\n'.join(readme) + '\n', encoding='utf-8')
 
@@ -714,19 +787,22 @@ def sync_capture_hook(venv, on):
     return changed
 
 
-def set_capture(venv, on):
-    """Remember the choice (the service keeps it) and apply it to the Policy Server's virtualenv now."""
+def set_capture(envs, on):
+    """Remember the choice (the service keeps it) and apply it now to each Python environment with the Policy Server."""
     HERMES.mkdir(parents=True, exist_ok=True)
     CAPTURE_FILE.write_text('on\n' if on else 'off\n')
     word = 'on' if on else 'off'
-    changed = sync_capture_hook(venv, on)
-    if changed is None:
-        print(f'Wire capture and readable reasoning: {word}, but there is no Policy Server virtualenv at {venv}'
-              + ('; pass --policy-venv' if on else ''))
-    elif changed:
-        print(f'Wire capture and readable reasoning: {word} in {venv}. It applies from the next Policy Server start.')
-    else:
-        print(f'Wire capture and readable reasoning: already {word} in {venv}.')
+    if not envs:
+        print(f'Wire capture and readable reasoning: {word}, but no Python environment with the Policy Server was found '
+              '(searched this folder and conda)' + ('; pass --policy-venv' if on else ''))
+    for env in envs:
+        try:
+            changed = sync_capture_hook(env, on)
+        except OSError as e:
+            print(f'WARNING: cannot change {env}: {e}')
+            continue
+        print(f'Wire capture and readable reasoning: {word} in {env}'
+              + ('. It applies from the next Policy Server start.' if changed else ' (already).'))
 
 
 # ---------- start at every boot: a systemd user service ----------
@@ -735,7 +811,19 @@ SERVICE = 'hermes-trace-upload.service'
 SERVICE_FILE = Path.home() / '.config/systemd/user' / SERVICE
 
 
-def service_unit(python):
+def service_options(cli):
+    """The options the boot service keeps: paths (made absolute) and settings given at setup."""
+    out = []
+    for flag, values in (('--agent-logs', cli.agent_logs), ('--eval-runs', cli.eval_runs), ('--policy-venv', cli.policy_venv)):
+        for value in values or []:
+            out += [flag, str(Path(value).resolve())]
+    out += ['--repo', cli.repo] if cli.repo else []
+    out += ['--interval', str(cli.interval)] if cli.interval != 120 else []
+    return out + [f for f, on in (('--with-images', cli.with_images),
+                                  ('--include-without-capture', cli.include_without_capture)) if on]
+
+
+def service_unit(python, options=()):
     script = Path(__file__).resolve()
     return f"""[Unit]
 Description=Hermes: upload RoboColosseum LLM reasoning traces to Hugging Face
@@ -748,7 +836,7 @@ Type=simple
 WorkingDirectory={script.parent}
 # Written by upload_llm_traces.py; running it again with no options rewrites this file.
 # The script builds or reuses hermes/venv and re-runs itself inside it.
-ExecStart={python} {script} --service
+ExecStart={python} {script} --service{''.join(' ' + shlex.quote(o) for o in options)}
 Environment=PYTHONUNBUFFERED=1
 Restart=always
 RestartSec=60
@@ -771,10 +859,10 @@ def systemd_available():
     return bool(shutil.which('systemctl')) and systemctl('show-environment', check=False).returncode == 0
 
 
-def install_service():
+def install_service(options=()):
     """Install (or refresh) the user service, make it start at boot without a login, and (re)start it."""
     ensure_venv()
-    unit = service_unit(sys.executable)
+    unit = service_unit(sys.executable, options)
     changed = not SERVICE_FILE.exists() or SERVICE_FILE.read_text() != unit
     if changed:
         SERVICE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -860,15 +948,17 @@ def parse_args():
     p.add_argument('--service', action='store_true', help='keep watching in the foreground (what the boot service runs)')
     p.add_argument('--uninstall-service', action='store_true', help='stop it starting at boot and remove the service')
     p.add_argument('--interval', type=int, default=120, help='seconds between checks for new traces (default 120)')
-    p.add_argument('--agent-logs', type=Path, default=HERE / 'robocolosseum-policy-server/agent-logs')
+    p.add_argument('--agent-logs', type=Path, action='append',
+                   help="a Policy Server LLM log folder (repeatable; default: found by searching this folder)")
     p.add_argument('--eval-runs', type=Path, action='append',
                    help='a folder holding Client eval folders (repeatable; default: found by searching this '
                         "folder for the evals' manifest.json, plus each Client config's evaluation_dir)")
     p.add_argument('--capture', choices=('on', 'off'),
                    help='turn wire capture and readable reasoning in the Policy Server on or off, then exit '
                         '(default: on; applies from its next start)')
-    p.add_argument('--policy-venv', type=Path, default=HERE / 'robocolosseum-policy-server/.venv',
-                   help="the Policy Server's virtualenv, where --capture puts its hook")
+    p.add_argument('--policy-venv', type=Path, action='append',
+                   help='a Python environment (virtualenv or conda) with the Policy Server, where the capture hook goes '
+                        '(repeatable; default: every one found in this folder and in conda)')
     p.add_argument('--run', action='append', default=[], help='only this run_id (repeatable)')
     p.add_argument('--model', action='append', default=[], help='only this model name (repeatable)')
     p.add_argument('--since', help='only traces from this date on (YYYY-MM-DD)')
@@ -885,35 +975,40 @@ SETTLE_S = 30  # a session record this new may still be followed by its recordin
 
 
 def upload_pass(args, connection, state, first):
-    """One check: stage every new or changed trace and upload them in one commit. Returns how many."""
-    logs = args.agent_logs.resolve()
-    if not logs.is_dir():
-        print(f'WARNING: no agent-logs folder at {logs}')
-        return 0
-    since = dt.datetime.strptime(args.since, '%Y-%m-%d').timestamp() if args.since else None
-    repo_state = state.setdefault(args.repo or '(dry-run)', {})
-    runs, found = {}, []
-    for root in args.eval_runs or client_eval_roots():
+    """One check: stage new or changed traces and upload them, at most MAX_PER_COMMIT per commit. Returns how many."""
+    log_dirs = [d for d in agent_log_dirs(args) if d.is_dir()]
+    runs, where = {}, []
+    for root in eval_dirs(args):
         if root.is_dir():
             in_root = eval_index(root)
             runs.update(in_root)
-            found.append(f'{os.path.relpath(root, HERE)} ({len(in_root)})')
-    where = f"Client evals: {len(runs)} runs in {', '.join(found) or 'no eval folder found'}"
-    if where != _eval_roots['log']:  # say where they are at the start and whenever it changes
-        print(where)
-        _eval_roots['log'] = where
+            where.append(f'{os.path.relpath(root, HERE)} ({len(in_root)} runs)')
+    said = (f"Policy Server logs: {', '.join(os.path.relpath(d, HERE) for d in log_dirs) or 'none found (yet; or pass --agent-logs)'}\n"
+            f"Client evals: {', '.join(where) or 'none found (traces go up without their eval; or pass --eval-runs)'}\n"
+            f"Policy Server environments (capture hook): {', '.join(map(str, policy_envs(args))) or 'none found'}")
+    if said != _found['said']:  # say what it found at the start and whenever that changes
+        print(said)
+        _found['said'] = said
+    if not log_dirs:
+        return 0
+    since = dt.datetime.strptime(args.since, '%Y-%m-%d').timestamp() if args.since else None
+    repo_state = state.setdefault(args.repo or '(dry-run)', {})
     staging = args.keep_staging.resolve() if args.keep_staging else Path(tempfile.mkdtemp(prefix='llm-traces-'))
     staging.mkdir(parents=True, exist_ok=True)
-    rows, skipped = [], {'unchanged': 0, 'no wire capture': 0, 'filtered': 0, 'nothing to upload': 0, 'too new': 0}
+    rows, skipped, more = [], {'unchanged': 0, 'no wire capture': 0, 'filtered': 0, 'nothing to upload': 0,
+                               'too new': 0}, False
     try:
-        for meta_path in sorted(logs.glob('*.json'), key=lambda q: q.stat().st_mtime):
+        records = sorted(((m, d) for d in log_dirs for m in d.glob('*.json')), key=lambda r: r[0].stat().st_mtime)
+        for meta_path, logs in records:
+            if len(rows) >= MAX_PER_COMMIT:
+                more = True  # the rest go up at the next checks
+                break
             mtime = meta_path.stat().st_mtime
             if time.time() - mtime < SETTLE_S:
                 skipped['too new'] += 1
                 continue
-            try:
-                meta = json.loads(meta_path.read_text())
-            except (OSError, json.JSONDecodeError):
+            meta = read_json(meta_path)
+            if not isinstance(meta, dict) or 'robot_type' not in meta:
                 continue
             name = (meta.get('model') or {}).get('name')
             if ((args.run and meta.get('run_id') not in args.run) or (args.model and name not in args.model)
@@ -942,7 +1037,8 @@ def upload_pass(args, connection, state, first):
                 continue
             rows.append((row, stamp))
         if rows or first:
-            print(f'{dt.datetime.now():%H:%M:%S}  {len(rows)} trace(s) to upload; '
+            print(f'{dt.datetime.now():%H:%M:%S}  {len(rows)} trace(s) to upload'
+                  + (' (more at the next check)' if more else '') + '; '
                   + ', '.join(f'{v} {k}' for k, v in skipped.items() if v))
         for row, _ in rows:
             print(f"  {row['start_time'][:19]}  {row['model']:26} side={row['side'] or '-'}  calls={row['llm_calls']}"
@@ -953,20 +1049,32 @@ def upload_pass(args, connection, state, first):
             return 0
 
         from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import EntryNotFoundError
+        from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
         api, token = connection()
-        index = {}
-        try:
-            for r in load_jsonl(hf_hub_download(args.repo, 'index.jsonl', repo_type='dataset', token=token,
-                                                force_download=True)):
-                index[r['log_id']] = r
-        except EntryNotFoundError:
-            pass
-        for row, stamp in rows:
-            index[row['log_id']] = {**row, 'upload_stamp': stamp}
-        write_index(list(index.values()), staging)
-        api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging),
-                          commit_message=f'Add or update {len(rows)} LLM trace(s)')
+        moved = [f"{row['moved_from']}/*" for row, _ in rows if row.get('moved_from')]
+        for attempt in range(5):
+            # Every station commits to this repo. Read index.jsonl at the repo's current revision and commit on top
+            # of exactly that revision; if another station committed in between, read and merge again (no lost rows).
+            head = api.repo_info(args.repo, repo_type='dataset').sha
+            index = {}
+            try:
+                for r in load_jsonl(hf_hub_download(args.repo, 'index.jsonl', repo_type='dataset', token=token,
+                                                    revision=head)):
+                    index[r['log_id']] = r
+            except EntryNotFoundError:
+                pass
+            for row, stamp in rows:
+                index[row['log_id']] = {**row, 'upload_stamp': stamp}
+            write_index(list(index.values()), staging)
+            try:
+                api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging), parent_commit=head,
+                                  delete_patterns=moved or None,
+                                  commit_message=f'Add or update {len(rows)} LLM trace(s) from {STATION}')
+                break
+            except HfHubHTTPError as e:
+                if getattr(e.response, 'status_code', None) not in (409, 412) or attempt == 4:
+                    raise
+                print(f'{dt.datetime.now():%H:%M:%S}  another station committed first; merging and trying again')
         for row, stamp in rows:
             repo_state[row['log_id']] = {'stamp': stamp, 'path': row['path'], 'uploaded': iso(time.time())}
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -1051,19 +1159,20 @@ def main():
         sync_from_repo(args, connection, state)
     once = args.once or args.dry_run
     if not once:
-        print(f'Watching {args.agent_logs} every {args.interval} s for new traces (Ctrl-C to stop).')
+        print(f'Checking for new traces every {args.interval} s (Ctrl-C to stop).')
     first = True
     while True:
         if not args.dry_run and capture_wanted():
-            try:  # put the hook back if the Policy Server's virtualenv was rebuilt
-                changed = sync_capture_hook(args.policy_venv, True)
-                if changed:
-                    print(f'Wire capture hook put into {args.policy_venv}; it applies from the next Policy Server start.')
-                elif changed is None and first:
-                    print(f'WARNING: no Policy Server virtualenv at {args.policy_venv}; wire capture is not on '
-                          f'(--policy-venv to point at it)')
-            except OSError as e:
-                print(f'WARNING: cannot put the wire capture hook into {args.policy_venv}: {e}')
+            envs = policy_envs(args)  # put the hook back if an environment was rebuilt, and into new ones
+            if not envs and first:
+                print('WARNING: no Python environment with the Policy Server found (searched this folder and conda); '
+                      'wire capture is not on (--policy-venv to point at it)')
+            for env in envs:
+                try:
+                    if sync_capture_hook(env, True):
+                        print(f'Wire capture hook put into {env}; it applies from the next Policy Server start.')
+                except OSError as e:
+                    print(f'WARNING: cannot put the wire capture hook into {env}: {e}')
         try:
             upload_pass(args, connection, state, first)
         except SystemExit:
@@ -1088,12 +1197,13 @@ if __name__ == '__main__':
         sys.exit(0)
     cli = parse_args()
     if cli.capture:
-        set_capture(cli.policy_venv, cli.capture == 'on')
+        set_capture(policy_envs(cli), cli.capture == 'on')
         sys.exit(0)
-    if not sys.argv[1:] and systemd_available():
-        # No options: set it up to run at every boot, start it now, and leave it to the service.
-        set_capture(cli.policy_venv, capture_wanted())
-        install_service()
+    one_off = cli.once or cli.service or cli.dry_run or cli.force or cli.run or cli.model or cli.since or cli.keep_staging
+    if not one_off and systemd_available():
+        # Set it up to run at every boot, start it now, and leave it to the service (which keeps the options given).
+        set_capture(policy_envs(cli), capture_wanted())
+        install_service(service_options(cli))
         sys.exit(0)
     bootstrap()   # re-runs this script inside hermes/venv
     start_log()
