@@ -9,6 +9,8 @@ Track export, and keeps each trace it can tie to a completed eval:
               40 min before the trace's first LLM call, and its result was submitted after that call; its task
               is the trace's goal, word for word
 
+Only traces timed against the Client's recording are kept (run s and frame filled in; the station's uploader
+does that once it finds the eval's recording); the others come in once their station uploads them again.
 At most one trace is kept per eval side: a station match first, else the latest trace. A time+task match is
 flagged ambiguous when another eval also fitted it, or another trace fitted the same eval side.
 
@@ -122,7 +124,8 @@ def read_trace(folder, blobs, revision):
     return {'robot': s.get('robot_type'), 'model': (s.get('model') or {}).get('name'), 'start': s.get('start_time'),
             'run_id': s.get('run_id'), 'log_id': s.get('log_id'), 'goal': goal, 'station_eval': ev.get('eval_id'),
             'station_side': ev.get('side'), 'offline': bool(ev.get('offline')), 'stop_reason': s.get('stop_reason'),
-            'llm_calls': s.get('llm_calls'), 'readable_reasoning_calls': s.get('calls_with_readable_reasoning')}
+            'llm_calls': s.get('llm_calls'), 'readable_reasoning_calls': s.get('calls_with_readable_reasoning'),
+            'aligned': bool(s.get('time_alignment'))}
 
 
 def match(traces, evals):
@@ -136,6 +139,8 @@ def match(traces, evals):
     for folder, t in traces.items():
         if t['run_id'] == 'router-run' or not (t['robot'] and t['model'] and t['start']):
             continue  # router-run: a policy-server test, not an eval
+        if not t['aligned']:
+            continue  # no run s or frame: its station has not found the eval's recording (yet)
         start = when(t['start'])
         if t['station_eval']:
             if t['station_eval'] in evals and not t['offline']:
@@ -218,7 +223,8 @@ def readme(rows, n_evals):
         'is the trace\'s goal, word for word. '
         'Checked on 669 traces whose eval was known: all 669 matched the right eval and side.', '',
         'At most one trace is kept per eval side. Traces whose eval is not completed on the Router, offline '
-        'evals and policy-server tests are left out.', '',
+        'evals and policy-server tests are left out, and so are traces not yet timed against the Client\'s '
+        'recording (no run s or frame); those come in once their station uploads them again.', '',
         '`ambiguous` is true for a `time+task` match when another eval also fitted it (same robot, model and '
         'task, started within 40 minutes, not yet submitted), or another trace fitted the same eval side. It is matched to the '
         'latest eval that fitted, which may be the wrong one.', '',
@@ -254,7 +260,8 @@ def main():
     for folder in set(traces) - set(folders):
         del traces[folder]
     changed = [f for f, blobs in folders.items() if 'session.json' in blobs
-               and (traces.get(f) or {}).get('key') != [blobs.get('session.json'), blobs.get('transcript.jsonl')]]
+               and ((traces.get(f) or {}).get('key') != [blobs.get('session.json'), blobs.get('transcript.jsonl')]
+                    or 'aligned' not in traces[f])]
     with ThreadPoolExecutor(16) as pool:
         for f, info in zip(changed, pool.map(lambda f: read_trace(f, folders[f], revision), changed)):
             traces[f] = {'key': [folders[f].get('session.json'), folders[f].get('transcript.jsonl')], **info}
