@@ -77,8 +77,12 @@ If it says `Client evals: none found`, traces go up without their eval.
 
 Each trace goes to one folder in the dataset and is updated there, never
 duplicated. A trace uploaded without its eval moves from `..._x_no-eval` to
-its eval's name once the eval is found. Stations upload at most 100 traces per
-commit and merge each other's index rows when they commit at the same time.
+its eval's name once the eval is found. Stations upload at most 100 traces at a
+time: the trace files first, then the index in a commit of its own, merged with
+other stations' rows if they commit at the same time.
+
+When you update the script on a station, it uploads all its traces once more;
+only the index changes, so this is quick.
 
 After the policy server restarts, its output shows a line starting with
 `[hermes] wire capture and readable reasoning on`.

@@ -90,7 +90,7 @@ KEY_URL = os.environ.get('HF_KEY_URL', 'http://tsang-key-network:9170/')
 REQUIREMENTS = ['huggingface_hub>=1.0,<2']
 DEFAULT_REPO_NAME = 'robocolosseum-llm-traces'
 STATION = socket.gethostname()  # which station a trace came from
-STAMP_VERSION = 2  # bump to make every station upload its traces again (2: robot and station in the index)
+STAMP_VERSION = 3  # bump to make every station upload its traces again (3: restore robot and station in the index)
 MAX_PER_COMMIT = 100  # traces per commit; the rest go up at the next checks
 # Provider keys that must never leave this machine; a staged trace containing one is not uploaded.
 # A key stands on its own: not inside a longer token such as the base64 of encrypted reasoning.
@@ -534,17 +534,20 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
 
 # ---------- the repo's index and README ----------
 
+INDEX_FILES = ('index.jsonl', 'index.csv', 'README.md')
 INDEX_FIELDS = ['start_time', 'date', 'model', 'robot', 'station', 'side', 'eval_id', 'offline', 'instruction', 'scene', 'outcome',
                 'stop_reason', 'llm_calls', 'readable_reasoning_calls', 'path', 'run_id', 'log_id']
 
 
 def write_index(rows, dest):
     rows = sorted(rows, key=lambda r: r.get('start_time') or '')
+    # Fields this version does not know (from a newer version on another station) are kept, not dropped.
+    extra = sorted({k for r in rows for k in r} - {*INDEX_FIELDS, 'upload_stamp', 'moved_from'})
     with open(dest / 'index.jsonl', 'w', encoding='utf-8') as f:
         for r in rows:
-            f.write(json.dumps({k: r.get(k) for k in [*INDEX_FIELDS, 'upload_stamp']}, ensure_ascii=False) + '\n')
+            f.write(json.dumps({k: r.get(k) for k in [*INDEX_FIELDS, *extra, 'upload_stamp']}, ensure_ascii=False) + '\n')
     with open(dest / 'index.csv', 'w', encoding='utf-8', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=INDEX_FIELDS, extrasaction='ignore')
+        w = csv.DictWriter(f, fieldnames=INDEX_FIELDS + extra, extrasaction='ignore')
         w.writeheader()
         w.writerows(rows)
     by_date = {}
@@ -1048,12 +1051,15 @@ def upload_pass(args, connection, state, first):
                 print(f'Staged files kept in {staging}')
             return 0
 
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import CommitOperationAdd, hf_hub_download
         from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
         api, token = connection()
         moved = [f"{row['moved_from']}/*" for row, _ in rows if row.get('moved_from')]
-        for attempt in range(5):
-            # Every station commits to this repo. Read index.jsonl at the repo's current revision and commit on top
+        # The trace files first: only this station writes them (Hugging Face may split them into several commits).
+        api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging), delete_patterns=moved or None,
+                          commit_message=f'Add or update {len(rows)} LLM trace(s) from {STATION}')
+        for attempt in range(10):
+            # Then the index, which every station rewrites: read it at the repo's current revision and commit on top
             # of exactly that revision; if another station committed in between, read and merge again (no lost rows).
             head = api.repo_info(args.repo, repo_type='dataset').sha
             index = {}
@@ -1065,16 +1071,19 @@ def upload_pass(args, connection, state, first):
                 pass
             for row, stamp in rows:
                 index[row['log_id']] = {**row, 'upload_stamp': stamp}
-            write_index(list(index.values()), staging)
+            tables = staging / '.index'
+            tables.mkdir(exist_ok=True)
+            write_index(list(index.values()), tables)
             try:
-                api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging), parent_commit=head,
-                                  delete_patterns=moved or None,
-                                  commit_message=f'Add or update {len(rows)} LLM trace(s) from {STATION}')
+                api.create_commit(repo_id=args.repo, repo_type='dataset', parent_commit=head,
+                                  operations=[CommitOperationAdd(n, str(tables / n)) for n in INDEX_FILES],
+                                  commit_message=f'Update the index: {len(rows)} trace(s) from {STATION}')
                 break
             except HfHubHTTPError as e:
-                if getattr(e.response, 'status_code', None) not in (409, 412) or attempt == 4:
+                if getattr(e.response, 'status_code', None) not in (409, 412) or attempt == 9:
                     raise
                 print(f'{dt.datetime.now():%H:%M:%S}  another station committed first; merging and trying again')
+                time.sleep(1 + attempt)
         for row, stamp in rows:
             repo_state[row['log_id']] = {'stamp': stamp, 'path': row['path'], 'uploaded': iso(time.time())}
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
