@@ -38,6 +38,11 @@ every Python environment with the Policy Server installed (a virtualenv there, o
 found. If something is elsewhere, set it up with --agent-logs, --eval-runs or --policy-venv: the service keeps
 the options it was set up with (run it again with the same options to keep them).
 
+It keeps itself up to date: at every start and every 6 hours it fetches the newest version from GitHub
+(hermes master). If that differs from this file and starts (it must run with --help), it replaces this file,
+keeps the old one as upload_llm_traces.py.prev, and restarts with it. A change to the capture hook applies from
+the next Policy Server start. HERMES_UPDATE_URL= (empty) turns self-updating off.
+
     python upload_llm_traces.py              # set up and start the boot service (once is enough)
     python upload_llm_traces.py --service    # keep uploading in this terminal instead (Ctrl-C stops)
     python upload_llm_traces.py --uninstall-service
@@ -92,6 +97,10 @@ DEFAULT_REPO_NAME = 'robocolosseum-llm-traces'
 STATION = socket.gethostname()  # which station a trace came from
 STAMP_VERSION = 3  # bump to make every station upload its traces again (3: restore robot and station in the index)
 MAX_PER_COMMIT = 100  # traces per commit; the rest go up at the next checks
+# It updates itself from here (hermes master); HERMES_UPDATE_URL= (empty) turns that off.
+UPDATE_URL = os.environ.get('HERMES_UPDATE_URL', 'https://raw.githubusercontent.com/sangnt1552314/hermes/master/'
+                                                 'support_tools/upload_llm_traces.py')
+UPDATE_EVERY_S = 6 * 3600
 # Provider keys that must never leave this machine; a staged trace containing one is not uploaded.
 # A key stands on its own: not inside a longer token such as the base64 of encrypted reasoning.
 SECRET = re.compile(r'(?<![A-Za-z0-9_+/=-])(sk-(?:or-|proj-|ant-)?[A-Za-z0-9_-]{20,200}|AIza[0-9A-Za-z_-]{30,60}'
@@ -592,19 +601,20 @@ def venv_python():
 
 def bootstrap():
     """Re-run this script inside hermes/venv, creating it (with huggingface_hub) when it is not ready."""
-    if Path(sys.prefix).resolve() == VENV.resolve():
-        return
-    py = ensure_venv()
-    os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
+    py = ensure_venv()  # also inside it: a new version of this script may need more
+    if Path(sys.prefix).resolve() != VENV.resolve():
+        os.execv(str(py), [str(py), str(Path(__file__).resolve()), *sys.argv[1:]])
 
 
 def ensure_venv():
     """hermes/venv with huggingface_hub, made when missing or broken. Returns its python."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    py = venv_python()
+    py, marker, wanted = venv_python(), VENV / 'hermes-requirements.txt', '\n'.join(REQUIREMENTS) + '\n'
     ready = py.exists() and subprocess.run([str(py), '-c', 'import huggingface_hub'],
                                            capture_output=True).returncode == 0
-    if not ready:
+    if ready and not marker.exists():
+        marker.write_text(wanted)  # made before the requirements were recorded: it has them
+    if not ready or marker.read_text() != wanted:
         with open(LOG_DIR / 'setup.log', 'a') as log:
             log.write(f'\n=== {dt.datetime.now().isoformat(timespec="seconds")} setting up {VENV}\n')
             log.flush()
@@ -618,6 +628,7 @@ def ensure_venv():
                 if subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode != 0:
                     sys.exit(f'Setup failed at: {" ".join(cmd)}\nSee {LOG_DIR / "setup.log"}. Remove {VENV} '
                              f'to start again (on Ubuntu, a missing venv module is: sudo apt install python3-venv).')
+        marker.write_text(wanted)
         print('Setup done.', flush=True)
     return py
 
@@ -916,6 +927,32 @@ class Tee:
         return getattr(self.stream, name)
 
 
+def self_update():
+    """Replace this script with the version at UPDATE_URL when it differs and passes a check. True if replaced."""
+    import urllib.request
+    me = Path(__file__).resolve()
+    try:
+        with urllib.request.urlopen(UPDATE_URL, timeout=30) as r:
+            new = r.read()
+    except Exception as e:
+        print(f'{dt.datetime.now():%H:%M:%S}  WARNING: cannot check for a new version: {type(e).__name__}: {e}')
+        return False
+    if new == me.read_bytes():
+        return False
+    candidate = me.with_name(me.name + '.new')
+    candidate.write_bytes(new)
+    check = subprocess.run([sys.executable, str(candidate), '--help'], capture_output=True, text=True, timeout=120)
+    if check.returncode != 0 or 'usage:' not in check.stdout:  # it must at least load and read its options
+        print(f'{dt.datetime.now():%H:%M:%S}  WARNING: the new version at {UPDATE_URL} fails to start; keeping this one')
+        candidate.unlink(missing_ok=True)
+        return False
+    shutil.copy2(me, me.with_name(me.name + '.prev'))
+    os.replace(candidate, me)
+    print(f'{dt.datetime.now():%H:%M:%S}  Updated {me.name} to the new version (previous one kept as {me.name}.prev); '
+          'restarting with it')
+    return True
+
+
 def start_log():
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     path = LOG_DIR / f'upload-{dt.datetime.now().strftime("%Y%m%d-%H%M%S")}.log'
@@ -1133,6 +1170,21 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         sys.exit('upload_llm_traces.py is already running on this machine (hermes/upload.lock); not starting another.')
+    once = args.once or args.dry_run
+    update_at = 0.0
+
+    def update_if_due():
+        """At the start and every UPDATE_EVERY_S, take the new version of this script if there is one."""
+        nonlocal update_at
+        if once or not UPDATE_URL or time.time() < update_at:
+            return
+        update_at = time.time() + UPDATE_EVERY_S
+        if self_update():
+            sys.stdout.flush()
+            lock.close()
+            os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])
+
+    update_if_due()
 
     def connection():
         """A fresh token each time (from the key service), and the repo, created private if needed."""
@@ -1162,15 +1214,16 @@ def main():
                     sys.exit(f'Cannot reach Hugging Face or the key service: {type(e).__name__}: {e}')
                 print(f'WARNING: {type(e).__name__}: {e}; retrying in {args.interval} s')
                 time.sleep(args.interval)
+                update_if_due()
 
     state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     if not args.dry_run:
         sync_from_repo(args, connection, state)
-    once = args.once or args.dry_run
     if not once:
         print(f'Checking for new traces every {args.interval} s (Ctrl-C to stop).')
     first = True
     while True:
+        update_if_due()
         if not args.dry_run and capture_wanted():
             envs = policy_envs(args)  # put the hook back if an environment was rebuilt, and into new ones
             if not envs and first:

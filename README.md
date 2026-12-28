@@ -46,7 +46,10 @@ Set it up once per station:
    usually do. Until it restarts, it saves no reasoning and nothing is
    uploaded.
 
-To update the script later, repeat all three steps.
+It updates itself: every 6 hours it downloads the newest version from this
+repo's master branch and restarts with it. A station needs the manual steps
+above only once, to get a version that does this (from 28 Dec 2026). Restart
+the policy server when its log says `Wire capture hook put into`.
 
 Check it:
 
