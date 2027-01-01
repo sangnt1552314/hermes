@@ -3,9 +3,10 @@
 ```
 hermes/
 ├── .github/workflows/
-│   └── filter-llm-traces.yml      runs filter_llm_traces.py every 6 hours
+│   └── filter-llm-traces.yml      runs restore_ and filter_llm_traces.py every 6 hours
 └── support_tools/
     ├── upload_llm_traces.py       runs automatically on every station
+    ├── restore_llm_traces.py      puts back what later uploads took out of traces
     ├── filter_llm_traces.py       keeps the traces of completed Router evals
     └── manual_extract_traces.py   run by hand to read traces
 ```
@@ -99,6 +100,18 @@ policy server:
 ```bash
 python3 upload_llm_traces.py --capture off
 python3 upload_llm_traces.py --capture on
+```
+
+## restore_llm_traces.py
+
+The Client deletes evals left untouched for 7 days, and uploaders older than
+fe49850 then upload those traces again without their eval and timing. This
+puts back, from the raw dataset's git history, what each trace had before:
+nothing is deleted or replaced. The workflow runs it before the filter.
+
+```bash
+python3 support_tools/restore_llm_traces.py            # count what it would restore
+python3 support_tools/restore_llm_traces.py --apply    # restore it
 ```
 
 ## filter_llm_traces.py
