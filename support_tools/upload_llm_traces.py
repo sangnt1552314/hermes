@@ -16,14 +16,19 @@ and as seconds into the run's recording, with the nearest recorded frame.
 Repo layout (times are the station's local time):
   README.md                      what is where, traces per day and model, the latest traces
   index.csv, index.jsonl         one row per trace: time, model, side, eval, task, outcome, path
-  traces/<YYYY-MM-DD>/<HHMMSS>_<model>_<side>_<eval>/
+  traces/<YYYY-MM-DD>/<HHMMSS>_<model>_<side>_<eval>_<id>/
       summary.md                 readable overview and per-call timeline (reasoning, tools, frame)
       session.json               run, eval and model details; how times map to the recording
       timeline.jsonl             one row per LLM call: time, run seconds, frame, reasoning, tool calls
       calls.jsonl                raw request/response of every LLM call
       transcript.jsonl           the conversation as the agent kept it
       blobs/                     camera images sent to the LLM (--with-images only)
-<eval> is ev-xxxxxxxx (Router eval) or off-xxxxxxxx (offline eval); both sides of an eval share it.
+<eval> is ev-xxxxxxxx (Router eval) or off-xxxxxxxx (offline eval); both sides of an eval share it. <id> is the
+start of the trace's log_id, so two stations never write the same folder (folders made before 2027-01-01 have none).
+
+Nothing in the repo is ever removed or replaced with less. A trace keeps the folder it was first uploaded to, and
+it goes up again only to add something (an eval outcome, say). If this station no longer has what the copy on
+Hugging Face has (its eval recording was deleted to free the disk, for example), the copy there is kept.
 
 Just run it once with any Python 3, with no options. It sets everything up and then runs by itself:
 it installs the systemd user service hermes-trace-upload.service, makes it start at every boot (even
@@ -469,7 +474,7 @@ def summary_markdown(row, session, tl):
 
 
 def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
-    """Copy one trace into dest/traces/<date>/<time>_<model>_<side>_<eval>/; returns (index row, stamp),
+    """Copy one trace into dest/traces/<date>/<time>_<model>_<side>_<eval>_<id>/; returns (index row, stamp),
     or None when it has nothing to upload."""
     log_id = meta_path.stem
     meta = json.loads(meta_path.read_text())
@@ -489,14 +494,11 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
     name = model.get('name') or 'unknown-model'
     start = trace_start(meta_path, calls)
     local = dt.datetime.fromtimestamp(start)
-    fresh = (f"traces/{local:%Y-%m-%d}/{local:%H%M%S}_{name}_{(ev or {}).get('side') or 'x'}"
-             f"_{short_id((ev or {}).get('eval_id'))}")
-    # A trace keeps its folder, except that it moves out of x_no-eval once its eval is found.
-    moved_from = known_path if known_path and ev and '_x_no-eval' in known_path else None
-    rel = known_path if known_path and not moved_from else fresh
+    # A trace keeps the folder it was first uploaded to (nothing is moved or deleted); a new one is named with its
+    # log_id too, so traces from two stations never share a folder.
+    rel = known_path or (f"traces/{local:%Y-%m-%d}/{local:%H%M%S}_{name}_{(ev or {}).get('side') or 'x'}"
+                         f"_{short_id((ev or {}).get('eval_id'))}_{log_id[:8]}")
     folder = dest / rel
-    if folder.exists():  # two sessions in the same second: keep them apart
-        rel, folder = f'{rel}_{log_id[:8]}', dest / f'{rel}_{log_id[:8]}'
     folder.mkdir(parents=True, exist_ok=True)
     ev_public = {k: v for k, v in ev.items() if k != 'run_dir'} if ev else None
     session = {
@@ -511,7 +513,7 @@ def stage_trace(meta_path, logs, runs, with_images, dest, known_path=None):
         'has_wire_capture': bool(wire),
     }
     row = {'start_time': iso(start), 'date': f'{local:%Y-%m-%d}', 'model': name, 'robot': meta.get('robot_type'),
-           'station': STATION, 'moved_from': moved_from,
+           'station': STATION,
            'side': (ev or {}).get('side'), 'eval_id': (ev or {}).get('eval_id'), 'offline': (ev or {}).get('offline'),
            'instruction': (ev or {}).get('instruction'), 'scene': (ev or {}).get('scene'),
            'outcome': json.dumps((ev or {}).get('outcome')) if (ev or {}).get('outcome') is not None else None,
@@ -551,7 +553,7 @@ INDEX_FIELDS = ['start_time', 'date', 'model', 'robot', 'station', 'side', 'eval
 def write_index(rows, dest):
     rows = sorted(rows, key=lambda r: r.get('start_time') or '')
     # Fields this version does not know (from a newer version on another station) are kept, not dropped.
-    extra = sorted({k for r in rows for k in r} - {*INDEX_FIELDS, 'upload_stamp', 'moved_from'})
+    extra = sorted({k for r in rows for k in r} - {*INDEX_FIELDS, 'upload_stamp'})
     with open(dest / 'index.jsonl', 'w', encoding='utf-8') as f:
         for r in rows:
             f.write(json.dumps({k: r.get(k) for k in [*INDEX_FIELDS, *extra, 'upload_stamp']}, ensure_ascii=False) + '\n')
@@ -571,7 +573,7 @@ def write_index(rows, dest):
               f'{dt.datetime.now().astimezone().isoformat(timespec="seconds")}. Times are station time, {tz}.', '',
               '## Layout', '', '```',
               'index.csv / index.jsonl          one row per trace: time, model, robot, station, side, eval, task, outcome, path',
-              'traces/<date>/<HHMMSS>_<model>_<side>_<eval>/',
+              'traces/<date>/<HHMMSS>_<model>_<side>_<eval>_<id>/   (<id>: start of the log_id; not on older folders)',
               '    summary.md                    readable overview and per-call timeline (reasoning, tools, frame)',
               '    session.json                  run, eval and model details; how times map to the recording',
               '    timeline.jsonl                one row per LLM call: time, run seconds, frame, reasoning, tool calls',
@@ -1014,6 +1016,13 @@ def parse_args():
 SETTLE_S = 30  # a session record this new may still be followed by its recording's last files
 
 
+def loses(new, old):
+    """True if old holds a value that new lacks, anywhere inside: replacing old with new would take it away."""
+    if isinstance(old, dict):
+        return any(loses(new.get(k) if isinstance(new, dict) else None, v) for k, v in old.items())
+    return old not in (None, '', [], {}) and new in (None, '', [], {})
+
+
 def upload_pass(args, connection, state, first):
     """One check: stage new or changed traces and upload them, at most MAX_PER_COMMIT per commit. Returns how many."""
     log_dirs = [d for d in agent_log_dirs(args) if d.is_dir()]
@@ -1036,7 +1045,20 @@ def upload_pass(args, connection, state, first):
     staging = args.keep_staging.resolve() if args.keep_staging else Path(tempfile.mkdtemp(prefix='llm-traces-'))
     staging.mkdir(parents=True, exist_ok=True)
     rows, skipped, more = [], {'unchanged': 0, 'no wire capture': 0, 'filtered': 0, 'nothing to upload': 0,
-                               'too new': 0}, False
+                               'too new': 0, 'kept as on Hugging Face (it has more)': 0}, False
+    hub = {}
+
+    def on_hub(path):
+        """This trace's session.json as it is on Hugging Face now, or None if it is not there."""
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import EntryNotFoundError
+        if not hub:
+            hub['api'], hub['token'] = connection()
+        try:
+            return json.loads(Path(hf_hub_download(args.repo, f'{path}/session.json', repo_type='dataset',
+                                                   token=hub['token'])).read_text())
+        except EntryNotFoundError:
+            return None
     try:
         records = sorted(((m, d) for d in log_dirs for m in d.glob('*.json')), key=lambda r: r[0].stat().st_mtime)
         for meta_path, logs in records:
@@ -1075,6 +1097,13 @@ def upload_pass(args, connection, state, first):
                 shutil.rmtree(staging / row['path'], ignore_errors=True)
                 skipped['unchanged'] += 1
                 continue
+            if known.get('path') and not args.dry_run and loses(
+                    json.loads((staging / row['path'] / 'session.json').read_text()), on_hub(known['path'])):
+                shutil.rmtree(staging / row['path'], ignore_errors=True)
+                known['stamp'] = stamp  # looked at again only when something changes here
+                STATE_FILE.write_text(json.dumps(state, indent=1))
+                skipped['kept as on Hugging Face (it has more)'] += 1
+                continue
             rows.append((row, stamp))
         if rows or first:
             print(f'{dt.datetime.now():%H:%M:%S}  {len(rows)} trace(s) to upload'
@@ -1090,10 +1119,10 @@ def upload_pass(args, connection, state, first):
 
         from huggingface_hub import CommitOperationAdd, hf_hub_download
         from huggingface_hub.errors import EntryNotFoundError, HfHubHTTPError
-        api, token = connection()
-        moved = [f"{row['moved_from']}/*" for row, _ in rows if row.get('moved_from')]
+        api, token = (hub['api'], hub['token']) if hub else connection()
         # The trace files first: only this station writes them (Hugging Face may split them into several commits).
-        api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging), delete_patterns=moved or None,
+        # Nothing is deleted: upload_folder only adds or replaces the files staged here.
+        api.upload_folder(repo_id=args.repo, repo_type='dataset', folder_path=str(staging),
                           commit_message=f'Add or update {len(rows)} LLM trace(s) from {STATION}')
         for attempt in range(10):
             # Then the index, which every station rewrites: read it at the repo's current revision and commit on top
